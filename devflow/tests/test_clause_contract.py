@@ -40,15 +40,23 @@ class ClauseContractCase(unittest.TestCase):
         self.df.decide = lambda content, qs: {q["name"]: {"name": q["name"], "probability": 0.0} for q in qs}
 
     def _seed_t98496ab2_repo(self, then_value, then_clauses=None) -> Path:
+        (self.repo_dir / "tx_runtime.py").write_text(
+            "def diagnose_failure(site: str, seq: int | None):\n"
+            "    if not site:\n"
+            "        return {'first_failed_condition': 'unknown', 'failure_sequence': None}\n"
+            "    return {'site': site, 'failure_sequence': seq, 'revoke_sequence': (seq or 0) + 1}\n",
+            encoding="utf-8",
+        )
         (self.repo_dir / "tests" / "test_tx_failure_receipts.py").write_text(
-            "import unittest\n\n"
+            "import unittest\n"
+            "from tx_runtime import diagnose_failure\n\n"
             "class TXRuntimeFailureTests(unittest.TestCase):\n"
             "    def test_runtime_first_failure_and_order_reach_persistence(self):\n"
-            "        diagnostic = {'site': 'guard', 'failure_sequence': 1, 'revoke_sequence': 2}\n"
+            "        diagnostic = diagnose_failure('guard', 1)\n"
             "        self.assertEqual(diagnostic['site'], 'guard')\n"
             "        self.assertLess(diagnostic['failure_sequence'], diagnostic['revoke_sequence'])\n\n"
             "    def test_event_and_diagnostic_loss_keep_unknowns_and_protection(self):\n"
-            "        diagnostic = {'first_failed_condition': 'unknown', 'failure_sequence': None}\n"
+            "        diagnostic = diagnose_failure('', None)\n"
             "        self.assertEqual(diagnostic['first_failed_condition'], 'unknown')\n"
             "        self.assertIsNone(diagnostic['failure_sequence'])\n\n"
             "    def test_illegal_diagnostics_do_not_change_legacy_policy_decision(self):\n"
@@ -184,11 +192,13 @@ class ClauseContractCase(unittest.TestCase):
         self.assertIn("mode='weak' 無效", joined)
 
         # `rejects` with mode="preserves" must still reject a test that lacks any negative/rejection assertion!
+        (self.repo_dir / "target_app.py").write_text("VALUE = {'status': 'ok'}\n", encoding="utf-8")
         (self.repo_dir / "tests" / "test_pos_only.py").write_text(
-            "import unittest\n\n"
+            "import unittest\n"
+            "import target_app\n\n"
             "class PosOnlyTests(unittest.TestCase):\n"
             "    def test_only_positive(self):\n"
-            "        res = {'status': 'ok'}\n"
+            "        res = dict(target_app.VALUE)\n"
             "        self.assertEqual(res['status'], 'ok')\n",
             encoding="utf-8",
         )
@@ -258,16 +268,17 @@ class ClauseContractCase(unittest.TestCase):
                 self.assertTrue(any(needle in e for e in errs), (tid, errs))
 
     def test_runner_reachability_and_coverage_resist_bypasses(self) -> None:
+        (self.repo_dir / "target_app.py").write_text("VAL = 2\n", encoding="utf-8")
         (self.repo_dir / "orphan").mkdir()
         (self.repo_dir / "orphan" / "test_unwired.py").write_text(
-            "def test_never_run():\n    x = 1 + 1\n    assert x == 2\n"
+            "import target_app\n\ndef test_never_run():\n    assert target_app.VAL == 2\n"
         )
         (self.repo_dir / "tests" / "sub").mkdir(parents=True)
         (self.repo_dir / "tests" / "sub" / "test_sub.py").write_text(
-            "def test_in_sub():\n    x = 1 + 1\n    assert x == 2\n"
+            "import target_app\n\ndef test_in_sub():\n    assert target_app.VAL == 2\n"
         )
         (self.repo_dir / "tests" / "test_wired.py").write_text(
-            "def test_in_tests():\n    x = 1 + 1\n    assert x == 2\n"
+            "import target_app\n\ndef test_in_tests():\n    assert target_app.VAL == 2\n"
         )
         # Comment mentioning pytest + `pip install pytest` + pattern `-p test_wired.py` must NOT mark orphan/sub reachable!
         (self.repo_dir / ".github" / "workflows" / "ci.yml").write_text(
@@ -401,6 +412,128 @@ class ClauseContractCase(unittest.TestCase):
                 os.environ.pop("HERMES_KANBAN_TASK", None)
             else:
                 os.environ["HERMES_KANBAN_TASK"] = old_kt
+
+    def test_python_runner_ast_rejects_excluded_and_self_contained_mock_and_malformed_json(self) -> None:
+        (self.repo_dir / "target_app.py").write_text("X = 1\n", encoding="utf-8")
+        (self.repo_dir / "tests" / "test_bridge_integration.py").write_text(
+            "import unittest\nimport target_app\n\n"
+            "class BridgeTests(unittest.TestCase):\n"
+            "    def test_bridge(self):\n"
+            "        self.assertEqual(target_app.X, 1)\n",
+            encoding="utf-8",
+        )
+        (self.repo_dir / "tests" / "test_included_reg.py").write_text(
+            "import unittest\nimport target_app\n\n"
+            "class IncludedTests(unittest.TestCase):\n"
+            "    def test_included(self):\n"
+            "        self.assertEqual(target_app.X, 1)\n"
+            "    def test_incompat_const_compare(self):\n"
+            "        assert target_app.X == 1\n"
+            "        if False:\n"
+            "            pass\n",
+            encoding="utf-8",
+        )
+        (self.repo_dir / "tests" / "test_pure_mock.py").write_text(
+            "import unittest\nfrom unittest.mock import MagicMock\n\n"
+            "class PureMockTests(unittest.TestCase):\n"
+            "    def test_fake_only(self):\n"
+            "        fn = MagicMock(return_value={'ok': True})\n"
+            "        self.assertEqual(fn()['ok'], True)\n",
+            encoding="utf-8",
+        )
+        # Runner script excludes `test_bridge_integration.py` even though its name appears in EXCLUDED!
+        (self.repo_dir / ".devflow" / "regression.py").write_text(
+            "import unittest\n"
+            "from pathlib import Path\n"
+            "ROOT = Path(__file__).resolve().parents[1]\n"
+            "EXCLUDED = {'test_bridge_integration.py'}\n"
+            "suite = unittest.TestLoader().discover(str(ROOT / 'tests'))\n",
+            encoding="utf-8",
+        )
+        (self.repo_dir / ".devflow" / "test.sh").write_text(
+            "#!/usr/bin/env bash\n"
+            "python .devflow/regression.py\n"
+            "timeout 30 pytest \"${args[@]}\"\n",
+            encoding="utf-8",
+        )
+
+        # 1) EXCLUDED filename inside regression.py must NOT grant reachability!
+        errs_excl = clause_contract.validate_scenario_clauses(
+            f"{EPIC}/AC-1.S1",
+            "應可達",
+            [{"id": "T1", "text": "應可達", "kind": "changes",
+              "tests": ["tests/test_bridge_integration.py::BridgeTests::test_bridge"]}],
+            repo_root=self.repo_dir,
+        )
+        self.assertTrue(any("未被任何 CI workflow 或 .devflow runner 執行" in e for e in errs_excl), errs_excl)
+
+        # 2) Pure-mock test without repo/target/subprocess import must fail AST lint!
+        errs_mock = clause_contract.validate_scenario_clauses(
+            f"{EPIC}/AC-1.S1",
+            "真實測試",
+            [{"id": "T1", "text": "真實測試", "kind": "changes",
+              "tests": ["tests/test_pure_mock.py::PureMockTests::test_fake_only"]}],
+            repo_root=self.repo_dir,
+        )
+        self.assertTrue(any("自造假物件測試" in e for e in errs_mock), errs_mock)
+
+        # 3) Genuine target-importing test discovered by regression.py passes!
+        errs_ok = clause_contract.validate_scenario_clauses(
+            f"{EPIC}/AC-1.S1",
+            "真實覆蓋",
+            [{"id": "T1", "text": "真實覆蓋", "kind": "changes",
+              "tests": ["tests/test_included_reg.py::IncludedTests::test_included"]}],
+            repo_root=self.repo_dir,
+        )
+        self.assertEqual(errs_ok, [], errs_ok)
+
+        # 4) `timeout 30` wrapper + direct unittest dotted invocation passes; shell-var `pytest "${args[@]}"` stays closed;
+        #    incompatible constant comparison `"a" < 1` must not crash `audit_test_ast` with TypeError.
+        (self.repo_dir / "tests" / "test_type_err.py").write_text(
+            "import unittest\nimport target_app\n\n"
+            "class TypeErrTests(unittest.TestCase):\n"
+            "    def test_incompat(self):\n"
+            "        self.assertEqual(target_app.X, 1)\n"
+            "        assert 'a' < 1\n",
+            encoding="utf-8",
+        )
+        ast_errs = clause_contract.audit_test_ast(
+            self.repo_dir / "tests" / "test_type_err.py",
+            "TypeErrTests",
+            "test_incompat",
+            repo_root=self.repo_dir,
+        )
+        self.assertEqual(ast_errs, [], ast_errs)
+        (self.repo_dir / ".github" / "workflows" / "ci.yml").write_text(
+            "run: timeout 30 python3 -m unittest tests.test_type_err\n"
+        )
+        reach_direct = clause_contract.check_runner_reachability(
+            self.repo_dir, self.repo_dir / "tests" / "test_type_err.py", "TypeErrTests", "test_incompat"
+        )
+        self.assertEqual(reach_direct, [], reach_direct)
+
+        # 5) Malformed `.devflow/scenarios.json` fails closed in `epic_acceptance_spec` / `plan_rules` / `cmd_check_clauses`!
+        (self.repo_dir / ".devflow" / "scenarios.json").write_text("{broken json", encoding="utf-8")
+        cards = {
+            EPIC: {
+                "title": "[EPIC] 壞 JSON 應失敗",
+                "body": "## 目標\n不可靜默略過\n\n## 驗收\n- AC-1 [lib] 必報錯\n",
+                "status": "todo",
+                "assignee": "orchestrator",
+                "workspace_kind": "dir",
+                "parents": ["t_s1"],
+            },
+            "t_s1": {
+                "title": "[SHIP] 部署",
+                "body": f"## 目標\n部署\n\n## 驗收\n覆蓋：AC-1\nEPIC: {EPIC}",
+                "status": "todo",
+                "assignee": "devops",
+                "workspace_kind": "dir",
+                "parents": [],
+            },
+        }
+        findings_bad_json = self.df.plan_rules("b", EPIC, cards)
+        self.assertTrue(any("無法解析" in f for f in findings_bad_json), findings_bad_json)
 
 
 if __name__ == "__main__":

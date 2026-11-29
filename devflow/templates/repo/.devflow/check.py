@@ -1418,11 +1418,40 @@ def prove_test(ref: str, base: str) -> tuple[str, str]:
     return "", f"test {ref}: BASE {tally(before)}; this PR {tally(after)}"
 
 
+def baseline_growth_errors(base: str) -> list[str]:
+    """Ensure `.devflow/rules/baseline.json` never gains entries in a PR (shrinking is allowed)."""
+    try:
+        head_baseline = load_baseline()
+    except (OSError, ValueError, KeyError, TypeError) as err:
+        return [f"{BASELINE}: 無法解析目前 baseline.json（{err}）"]
+    p = subprocess.run(["git", "show", f"{base}:{BASELINE.as_posix()}"], capture_output=True, text=True, errors="replace")
+    if p.returncode != 0:
+        base_baseline: Counter = Counter()
+    else:
+        try:
+            data = json.loads(p.stdout)
+            entries = data.get("entries") if isinstance(data, dict) else None
+            if not isinstance(entries, list):
+                return [f"{BASELINE}: base 版本 baseline.json 格式無效"]
+            base_baseline = Counter((e["rule"], e["path"], e["text"]) for e in entries)
+        except (ValueError, KeyError, TypeError) as err:
+            return [f"{BASELINE}: base 版本 baseline.json 無法解析（{err}）"]
+    errs: list[str] = []
+    for (rule, path, text), count in sorted((head_baseline - base_baseline).items()):
+        if count > 0:
+            errs.append(
+                f"{BASELINE} 不得新增或擴增豁免條目（僅允許縮減）：rule={rule} path={path} line={text[:80]!r}"
+            )
+    return errs
+
+
 def pr_gate(base: str, title: str, body: str, rules: list[Rule]) -> tuple[list[str], list[str]]:
     """Returns (problems, proofs): proofs say what each new lesson was checked against, so a
     passing gate log shows the evidence instead of only a count."""
     changes = pr_changes(base)
     errs, proofs = [], []
+    if BASELINE.as_posix() in changes:
+        errs.extend(baseline_growth_errors(base))
     budget_rules = [r for r in rules if r.kind in ("diff_budget", "diff_policy")]
     if budget_rules:
         stats = pr_numstat(base)

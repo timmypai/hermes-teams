@@ -3,8 +3,10 @@ from __future__ import annotations
 
 import ast
 import fnmatch
+import json
 import re
 import shlex
+import sys
 from contextlib import suppress
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -15,6 +17,11 @@ VALID_REJECT_MODES = frozenset({"new", "preserves"})
 _IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _CLAIM_SPLIT_RE = re.compile(r"[;；]+")
 _EXIT_CODE_NAMES = frozenset({"returncode", "exit_code", "status_code"})
+_EXEC_TARGET_MODULES = frozenset({"subprocess", "importlib", "runpy"})
+_TEST_FRAMEWORK_MODULES = frozenset({"unittest", "pytest", "_pytest", "mock"})
+_UNITTEST_VALUE_FLAGS = frozenset({"-k", "--durations"})
+_TIMEOUT_VALUE_FLAGS = frozenset({"-k", "--kill-after", "-s", "--signal"})
+_EXCL_VAR_TOKENS = ("EXCLUD", "SKIP", "IGNOR", "HOST_ROUTED", "DISABLED")
 
 _NEGATIVE_ASSERT_CALLS = frozenset({
     "assertRaises", "assertRaisesRegex", "assertWarns", "assertWarnsRegex",
@@ -356,23 +363,26 @@ def _const_eval(expr: ast.AST) -> tuple[bool, Any]:
             ok_r, right = _const_eval(comp)
             if not ok_r:
                 return False, None
-            if isinstance(op, ast.Eq):
-                res = cur == right
-            elif isinstance(op, ast.NotEq):
-                res = cur != right
-            elif isinstance(op, ast.Is):
-                res = cur is right
-            elif isinstance(op, ast.IsNot):
-                res = cur is not right
-            elif isinstance(op, ast.Lt):
-                res = cur < right
-            elif isinstance(op, ast.LtE):
-                res = cur <= right
-            elif isinstance(op, ast.Gt):
-                res = cur > right
-            elif isinstance(op, ast.GtE):
-                res = cur >= right
-            else:
+            try:
+                if isinstance(op, ast.Eq):
+                    res = cur == right
+                elif isinstance(op, ast.NotEq):
+                    res = cur != right
+                elif isinstance(op, ast.Is):
+                    res = cur is right
+                elif isinstance(op, ast.IsNot):
+                    res = cur is not right
+                elif isinstance(op, ast.Lt):
+                    res = cur < right
+                elif isinstance(op, ast.LtE):
+                    res = cur <= right
+                elif isinstance(op, ast.Gt):
+                    res = cur > right
+                elif isinstance(op, ast.GtE):
+                    res = cur >= right
+                else:
+                    return False, None
+            except TypeError:
                 return False, None
             if not res:
                 return True, False
@@ -477,15 +487,48 @@ def _call_is_negative(node: ast.Call, cname: str) -> bool:
     return False
 
 
+def _test_file_references_target(tree: ast.AST, repo_root: Path | None) -> bool:
+    """Reject self-contained pure-mock test files that define local classes/functions while importing
+    only stdlib/unittest/pytest/mock (without `subprocess`/`importlib`/`runpy` or any repo/target module)."""
+    _ = repo_root
+    stdlib = getattr(sys, "stdlib_module_names", frozenset())
+    has_target_import = False
+    has_local_defs = False
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+            has_local_defs = True
+        elif isinstance(node, ast.Import):
+            for alias in node.names:
+                top = (alias.name or "").split(".", 1)[0]
+                if top in _EXEC_TARGET_MODULES or (top and top not in stdlib and top not in _TEST_FRAMEWORK_MODULES):
+                    has_target_import = True
+                    break
+        elif isinstance(node, ast.ImportFrom):
+            if node.level > 0:
+                has_target_import = True
+                break
+            top = (node.module or "").split(".", 1)[0]
+            if top in _EXEC_TARGET_MODULES or (top and top not in stdlib and top not in _TEST_FRAMEWORK_MODULES):
+                has_target_import = True
+                break
+        if has_target_import:
+            return True
+    return not has_local_defs
+
+
 def audit_test_ast(file_path: Path, class_name: str | None, func_name: str, *,
-                   require_negative: bool = False) -> list[str]:
-    """Statically verify a Python test function exists, is non-empty, has non-tautological assertions,
-    is not exit-code-only, and (if `require_negative`) asserts at least one rejection/negative check."""
+                   require_negative: bool = False, repo_root: Path | None = None) -> list[str]:
+    """Statically verify a Python test function exists, is non-empty, references a real target module
+    or execution primitive (when `repo_root` is given), has non-tautological assertions, is not
+    exit-code-only, and (if `require_negative`) asserts at least one rejection/negative check."""
     try:
         source = file_path.read_text(encoding="utf-8")
         tree = ast.parse(source, filename=str(file_path))
     except (OSError, SyntaxError) as err:
         return [f"測試檔 {file_path.name} 無法解析（{err}）"]
+
+    if repo_root is not None and not _test_file_references_target(tree, repo_root):
+        return [f"{file_path.name}::{func_name} 僅匯入標準庫／測試框架且未引用受測模組或執行目標，疑似自造假物件測試"]
 
     target_fn: ast.FunctionDef | ast.AsyncFunctionDef | None = None
     if class_name:
@@ -562,8 +605,8 @@ def audit_test_ast(file_path: Path, class_name: str | None, func_name: str, *,
     return []
 
 
-def _collect_runner_texts(repo_root: Path) -> list[str]:
-    texts: list[str] = []
+def _collect_runner_texts(repo_root: Path) -> list[tuple[Path, str]]:
+    items: list[tuple[Path, str]] = []
     for folder in (repo_root / ".github" / "workflows", repo_root / ".devflow"):
         if not folder.is_dir():
             continue
@@ -572,13 +615,43 @@ def _collect_runner_texts(repo_root: Path) -> list[str]:
                 if p.name == "scenarios.json":
                     continue
                 with suppress(OSError, ValueError):
-                    texts.append(p.read_text(encoding="utf-8", errors="replace"))
+                    items.append((p, p.read_text(encoding="utf-8", errors="replace")))
     for root_file in ("pyproject.toml", "Makefile"):
         rf = repo_root / root_file
         if rf.is_file():
             with suppress(OSError, ValueError):
-                texts.append(rf.read_text(encoding="utf-8", errors="replace"))
-    return texts
+                items.append((rf, rf.read_text(encoding="utf-8", errors="replace")))
+    return items
+
+
+def _unwrap_cmd_prefixes(toks: list[str]) -> list[str]:
+    """Unwrap leading `VAR=val`, `env`, and `timeout` wrappers around a shell command."""
+    changed = True
+    while toks and changed:
+        changed = False
+        while toks and re.match(r"^[A-Za-z_][A-Za-z0-9_]*=.*", toks[0]):
+            toks = toks[1:]
+            changed = True
+        if not toks:
+            break
+        cmd = PurePosixPath(toks[0]).name
+        if cmd == "env":
+            toks = toks[1:]
+            while toks and (toks[0].startswith("-") or re.match(r"^[A-Za-z_][A-Za-z0-9_]*=.*", toks[0])):
+                toks = toks[1:]
+            changed = True
+        elif cmd == "timeout":
+            i = 1
+            while i < len(toks) and toks[i].startswith("-"):
+                if toks[i] in _TIMEOUT_VALUE_FLAGS:
+                    i += 2
+                else:
+                    i += 1
+            if i < len(toks):
+                i += 1  # consume duration operand
+            toks = toks[i:]
+            changed = True
+    return toks
 
 
 def _split_shell_segments(runner_text: str) -> list[list[str]]:
@@ -597,8 +670,7 @@ def _split_shell_segments(runner_text: str) -> list[list[str]]:
                 toks = shlex.split(chunk, comments=True)
             except ValueError:
                 toks = chunk.split()
-            while toks and re.match(r"^[A-Za-z_][A-Za-z0-9_]*=.*", toks[0]):
-                toks = toks[1:]
+            toks = _unwrap_cmd_prefixes(toks)
             if toks:
                 segments.append(toks)
     return segments
@@ -607,6 +679,11 @@ def _split_shell_segments(runner_text: str) -> list[list[str]]:
 def _is_python_bin(tok: str) -> bool:
     name = PurePosixPath(tok).name
     return name == "python" or name.startswith("python3")
+
+
+def _is_shell_var(tok: str) -> bool:
+    s = (tok or "").strip()
+    return s.startswith("$") or "${" in s or s.startswith('"$') or s.startswith("'$")
 
 
 def _unittest_discover_match(toks: list[str], rel_posix: str, filename: str) -> bool:
@@ -661,6 +738,73 @@ def _unittest_discover_match(toks: list[str], rel_posix: str, filename: str) -> 
     return parent_dir == start_dir or parent_dir.startswith(start_dir + "/")
 
 
+def _unittest_direct_match(
+    toks: list[str],
+    rel_posix: str,
+    filename: str,
+    class_name: str | None,
+    func_name: str,
+) -> bool:
+    """Match direct `python -m unittest <target>` (path or dotted module/class/method) invocations."""
+    if not filename.endswith(".py"):
+        return False
+    idx = 0
+    if _is_python_bin(toks[0]):
+        idx = 1
+        while idx < len(toks) and toks[idx] != "-m":
+            idx += 2 if toks[idx] in ("-c", "-W") else 1
+        if idx + 1 >= len(toks) or toks[idx] != "-m" or toks[idx + 1] != "unittest":
+            return False
+        idx += 2
+    elif toks[0] == "unittest":
+        idx = 1
+    else:
+        return False
+    args = toks[idx:]
+    if args and args[0] == "discover":
+        return False
+    pos: list[str] = []
+    saw_shell_var = False
+    i = 0
+    while i < len(args):
+        arg = args[i]
+        if _is_shell_var(arg):
+            saw_shell_var = True
+            i += 1
+            continue
+        if arg in _UNITTEST_VALUE_FLAGS and i + 1 < len(args):
+            i += 2
+            continue
+        if arg.startswith("-"):
+            i += 1
+            continue
+        pos.append(arg.strip("./"))
+        i += 1
+    if not pos:
+        if saw_shell_var:
+            return False
+        parent_dir = PurePosixPath(rel_posix).parent.as_posix()
+        return fnmatch.fnmatchcase(filename, "test*.py") and (parent_dir == "." or parent_dir.startswith("tests"))
+
+    valid_targets: set[str] = {rel_posix}
+    if rel_posix == filename:
+        valid_targets.add(filename)
+    if rel_posix.endswith(".py"):
+        mods = [rel_posix[:-3].replace("/", ".")]
+        if rel_posix.startswith("tests/"):
+            mods.append(rel_posix[6:-3].replace("/", "."))
+        for mod in mods:
+            if not mod:
+                continue
+            valid_targets.add(mod)
+            if class_name:
+                valid_targets.add(f"{mod}.{class_name}")
+                valid_targets.add(f"{mod}.{class_name}.{func_name}")
+            else:
+                valid_targets.add(f"{mod}.{func_name}")
+    return any(t in valid_targets for t in pos)
+
+
 def _pytest_invocation_match(toks: list[str], rel_posix: str, filename: str) -> bool:
     if not (filename.startswith("test_") and filename.endswith(".py")) and not filename.endswith("_test.py"):
         return False
@@ -677,9 +821,14 @@ def _pytest_invocation_match(toks: list[str], rel_posix: str, filename: str) -> 
         return False
     args = toks[idx:]
     pos_targets: list[str] = []
+    saw_shell_var = False
     i = 0
     while i < len(args):
         arg = args[i]
+        if _is_shell_var(arg):
+            saw_shell_var = True
+            i += 1
+            continue
         if arg in _PYTEST_VALUE_FLAGS and i + 1 < len(args):
             i += 2
             continue
@@ -689,7 +838,7 @@ def _pytest_invocation_match(toks: list[str], rel_posix: str, filename: str) -> 
         pos_targets.append(arg.split("::", 1)[0].strip("./"))
         i += 1
     if not pos_targets:
-        return True
+        return not saw_shell_var
     for tgt in pos_targets:
         if not tgt or tgt == ".":
             return True
@@ -698,17 +847,110 @@ def _pytest_invocation_match(toks: list[str], rel_posix: str, filename: str) -> 
     return False
 
 
-def _runner_discovers_path(runner_text: str, rel_posix: str, filename: str) -> bool:
+def _str_literals(node: ast.AST) -> set[str]:
+    return {
+        n.value for n in ast.walk(node)
+        if isinstance(n, ast.Constant) and isinstance(n.value, str) and n.value
+    }
+
+
+def _python_runner_discovers_path(
+    runner_text: str,
+    rel_posix: str,
+    filename: str,
+    class_name: str | None,
+    func_name: str,
+) -> bool:
+    """Parse Python `.devflow/*.py` runners with AST to detect real `unittest.discover` or
+    `loadTestsFromName` calls while explicitly honoring module-level exclusion sets (`EXCLUDED`, etc.)."""
     if not filename.endswith(".py"):
         return False
-    non_comment_lines = [ln for ln in runner_text.splitlines() if ln.strip() and not ln.strip().startswith("#")]
-    active_text = "\n".join(non_comment_lines)
-    if re.search(rf"(?<![A-Za-z0-9_./-]){re.escape(rel_posix)}(?![A-Za-z0-9_.-])", active_text):
-        return True
-    if re.search(rf"(?<![A-Za-z0-9_.-]){re.escape(filename)}(?![A-Za-z0-9_.-])", active_text):
+    try:
+        tree = ast.parse(runner_text)
+    except SyntaxError:
+        return False
+
+    excluded: set[str] = set()
+    for node in tree.body:
+        targets: list[ast.AST] = []
+        val: ast.AST | None = None
+        if isinstance(node, ast.Assign):
+            targets, val = node.targets, node.value
+        elif isinstance(node, ast.AnnAssign) and node.value is not None:
+            targets, val = [node.target], node.value
+        if val is None:
+            continue
+        for tgt in targets:
+            if isinstance(tgt, ast.Name) and any(tok in tgt.id.upper() for tok in _EXCL_VAR_TOKENS):
+                excluded.update(_str_literals(val))
+
+    if filename in excluded or rel_posix in excluded:
+        return False
+    mod_short = rel_posix[6:-3].replace("/", ".") if rel_posix.startswith("tests/") else rel_posix[:-3].replace("/", ".")
+    if mod_short in excluded:
+        return False
+
+    parent_dir = PurePosixPath(rel_posix).parent.as_posix()
+    valid_mod_targets: set[str] = {mod_short, rel_posix[:-3].replace("/", ".")}
+    for m in list(valid_mod_targets):
+        if class_name:
+            valid_mod_targets.add(f"{m}.{class_name}")
+            valid_mod_targets.add(f"{m}.{class_name}.{func_name}")
+        else:
+            valid_mod_targets.add(f"{m}.{func_name}")
+
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Attribute):
+            continue
+        attr = node.func.attr
+        if attr in ("loadTestsFromName", "loadTestsFromNames") and node.args:
+            for s in _str_literals(node.args[0]):
+                if s in valid_mod_targets:
+                    return True
+        elif attr == "discover":
+            start_arg = node.args[0] if node.args else next(
+                (kw.value for kw in node.keywords if kw.arg == "start_dir"), None
+            )
+            pat_arg = node.args[1] if len(node.args) > 1 else next(
+                (kw.value for kw in node.keywords if kw.arg == "pattern"), None
+            )
+            pattern = "test*.py"
+            if isinstance(pat_arg, ast.Constant) and isinstance(pat_arg.value, str) and pat_arg.value:
+                pattern = pat_arg.value
+            if not fnmatch.fnmatchcase(filename, pattern):
+                continue
+            start_lits = _str_literals(start_arg) if start_arg is not None else set()
+            if "tests" in start_lits:
+                if parent_dir == "tests" or parent_dir.startswith("tests/"):
+                    return True
+            elif start_lits:
+                for sl in start_lits:
+                    s_clean = sl.strip("./")
+                    if not s_clean or parent_dir == s_clean or parent_dir.startswith(s_clean + "/"):
+                        return True
+            else:
+                if parent_dir == "." or parent_dir.startswith("tests"):
+                    return True
+    return False
+
+
+def _runner_discovers_path(
+    runner_text: str,
+    rel_posix: str,
+    filename: str,
+    *,
+    class_name: str | None = None,
+    func_name: str = "",
+    is_python_runner: bool = False,
+) -> bool:
+    if not filename.endswith(".py"):
+        return False
+    if is_python_runner and _python_runner_discovers_path(runner_text, rel_posix, filename, class_name, func_name):
         return True
     for toks in _split_shell_segments(runner_text):
         if _unittest_discover_match(toks, rel_posix, filename):
+            return True
+        if _unittest_direct_match(toks, rel_posix, filename, class_name, func_name):
             return True
         if _pytest_invocation_match(toks, rel_posix, filename):
             return True
@@ -717,25 +959,210 @@ def _runner_discovers_path(runner_text: str, rel_posix: str, filename: str) -> b
 
 def check_runner_reachability(repo_root: Path, test_path: Path, class_name: str | None, func_name: str, *,
                               require_runner: bool = False) -> list[str]:
-    """Verify `test_path` is referenced or discovered by non-comment CI/devflow runner entrypoints."""
+    """Verify `test_path` is actually executed or discovered by parsed CI / `.devflow` runner invocations."""
     base = repo_root.resolve()
     try:
         rel_posix = test_path.resolve().relative_to(base).as_posix()
     except ValueError:
         return [f"測試檔 {test_path} 不在 repo 根目錄 {repo_root} 內"]
-    runner_texts = _collect_runner_texts(repo_root)
-    if not runner_texts:
+    runner_items = _collect_runner_texts(repo_root)
+    if not runner_items:
         return ["找不到任何 CI 或 .devflow runner 執行定義，無法驗證可達性"] if require_runner else []
     filename = test_path.name
-    for txt in runner_texts:
-        active_text = "\n".join(ln for ln in txt.splitlines() if ln.strip() and not ln.strip().startswith("#"))
-        if _runner_discovers_path(txt, rel_posix, filename):
-            return []
-        if class_name and re.search(rf"\b{re.escape(class_name)}\b", active_text):
-            return []
-        if re.search(rf"\b{re.escape(func_name)}\b", active_text):
+    for rpath, txt in runner_items:
+        if _runner_discovers_path(
+            txt,
+            rel_posix,
+            filename,
+            class_name=class_name,
+            func_name=func_name,
+            is_python_runner=(rpath.suffix.lower() == ".py"),
+        ):
             return []
     return [f"測試 {rel_posix}::{func_name} 未被任何 CI workflow 或 .devflow runner 執行／探索到"]
+
+
+def canonical_test_keys(test_id: str) -> set[str]:
+    """Generate deterministic canonical lookup keys across `file.py::[Class::]func` and dotted unittest IDs."""
+    tid = str(test_id or "").strip()
+    if not tid:
+        return set()
+    keys: set[str] = {tid}
+    if "::" in tid:
+        parts = [p.strip() for p in tid.split("::")]
+        rel = parts[0].strip("./")
+        keys.add("::".join([rel, *parts[1:]]))
+        if rel.endswith(".py"):
+            mod = rel[:-3].replace("/", ".")
+            keys.add(".".join([mod, *parts[1:]]))
+            if rel.startswith("tests/"):
+                short_mod = rel[6:-3].replace("/", ".")
+                keys.add(".".join([short_mod, *parts[1:]]))
+    else:
+        segs = tid.split(".")
+        if len(segs) >= 2:
+            for mod_end in range(len(segs) - 1, max(0, len(segs) - 3), -1):
+                mod_path = "/".join(segs[:mod_end]) + ".py"
+                tail = "::".join(segs[mod_end:])
+                keys.add(f"{mod_path}::{tail}")
+                if not mod_path.startswith("tests/"):
+                    keys.add(f"tests/{mod_path}::{tail}")
+    return keys
+
+
+def lookup_test_result(results_map: dict[str, dict[str, Any]] | None, test_id: str) -> dict[str, Any] | None:
+    """Resolve a named test outcome from a runner `tests` map without ambiguous substring guessing."""
+    if not isinstance(results_map, dict) or not results_map:
+        return None
+    tid = str(test_id or "").strip()
+    if tid in results_map and isinstance(results_map[tid], dict):
+        return results_map[tid]
+    want_keys = canonical_test_keys(tid)
+    matches: list[dict[str, Any]] = []
+    for k, val in results_map.items():
+        if not isinstance(val, dict):
+            continue
+        if want_keys & canonical_test_keys(str(k)):
+            matches.append(val)
+    return matches[0] if len(matches) == 1 else None
+
+
+def verify_receipt_key(root: Path | None, receipt: dict[str, str]) -> tuple[bool, str]:
+    """Safely read a receipt JSON inside `root` and confirm `receipt['key']` is present and non-empty."""
+    if root is None:
+        return False, "缺少證據根目錄以驗證收據"
+    rfile = str((receipt or {}).get("file") or "").strip()
+    rkey = str((receipt or {}).get("key") or "").strip()
+    if not _is_safe_rel_path(rfile) or not rkey:
+        return False, f"收據規格 {receipt!r} 無效"
+    base = root.resolve()
+    try:
+        cand = (base / rfile).resolve()
+    except ValueError:
+        return False, f"收據路徑 {rfile!r} 無效"
+    if not cand.is_relative_to(base) or not cand.is_file():
+        return False, f"證據缺少收據檔案 {rfile!r}"
+    try:
+        cur: Any = json.loads(cand.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as err:
+        return False, f"收據檔案 {rfile!r} 無法解析：{err}"
+    for part in rkey.split("."):
+        if isinstance(cur, dict) and part in cur:
+            cur = cur[part]
+        else:
+            return False, f"收據檔案 {rfile!r} 缺少欄位 {rkey!r}"
+    if cur is None or cur is False or cur == "" or cur == [] or cur == {}:
+        return False, f"收據檔案 {rfile!r} 的欄位 {rkey!r} 為空值（{cur!r}）"
+    return True, ""
+
+
+def evaluate_scenario_clauses_runtime(
+    sid: str,
+    then_text: str,
+    clauses: list[dict[str, Any]],
+    *,
+    head_results: dict[str, dict[str, Any]] | None,
+    base_results: dict[str, dict[str, Any]] | None,
+    integration_results: dict[str, dict[str, Any]] | None = None,
+    head_receipt_root: Path | None = None,
+    integration_receipt_root: Path | None = None,
+    exempt: str | None = None,
+    approved_manuals: set[str] | None = None,
+    require_integration: bool = True,
+) -> tuple[list[dict[str, Any]], list[str]]:
+    """Deterministically verify every clause of a scenario against actual head/base/integration
+    per-test execution receipts (`test-results.json`), JSON receipts, and explicit human approvals."""
+    errs = check_clause_coverage(sid, then_text, clauses)
+    clause_rows: list[dict[str, Any]] = []
+    approvals = approved_manuals or set()
+
+    for clause in clauses:
+        cid = clause["id"]
+        kind = clause["kind"]
+        mode = clause.get("mode") if kind == "rejects" else None
+        tests = list(clause.get("tests") or [])
+        receipt = clause.get("receipt")
+        c_errs: list[str] = []
+
+        if kind == "manual":
+            key = f"{sid}/{cid}"
+            if key in approvals:
+                clause_rows.append({"id": cid, "kind": kind, "verdict": "PASS", "manual_approved": True})
+            else:
+                msg = f"{sid} 子句 {cid}（kind=manual）需人工驗證並在 PR／紀錄提供 `Approved-manual: {key} <至少 10 字理由>`"
+                c_errs.append(msg)
+                clause_rows.append({"id": cid, "kind": kind, "verdict": "MANUAL", "manual_approved": False})
+            errs.extend(c_errs)
+            continue
+
+        # 1. Head (& Integration when in final mode) must actually run and PASS every bound test (never skipped!).
+        if tests:
+            if head_results is None:
+                c_errs.append(f"{sid} 子句 {cid}：PR head 證據缺少 per-test 收據 `test-results.json`")
+            else:
+                for tid in tests:
+                    res = lookup_test_result(head_results, tid)
+                    st = (res or {}).get("status") if isinstance(res, dict) else None
+                    if res is None:
+                        c_errs.append(f"{sid} 子句 {cid}：PR head `test-results.json` 未執行具名測試 {tid}")
+                    elif st != "passed":
+                        c_errs.append(f"{sid} 子句 {cid}：PR head 測試 {tid} 狀態為 {st!r}（必須為 'passed'，不可跳過）")
+
+            if require_integration:
+                if integration_results is None:
+                    c_errs.append(f"{sid} 子句 {cid}：integration 證據缺少 per-test 收據 `test-results.json`")
+                else:
+                    for tid in tests:
+                        res = lookup_test_result(integration_results, tid)
+                        st = (res or {}).get("status") if isinstance(res, dict) else None
+                        if res is None:
+                            c_errs.append(f"{sid} 子句 {cid}：integration `test-results.json` 未執行具名測試 {tid}")
+                        elif st != "passed":
+                            c_errs.append(f"{sid} 子句 {cid}：integration 測試 {tid} 狀態為 {st!r}（必須為 'passed'）")
+
+        # 2. Receipt verification for `preserves` clauses declaring a JSON receipt.
+        if kind == "preserves" and receipt is not None:
+            ok_h, msg_h = verify_receipt_key(head_receipt_root, receipt)
+            if not ok_h:
+                c_errs.append(f"{sid} 子句 {cid}（PR head）：{msg_h}")
+            if require_integration:
+                ok_i, msg_i = verify_receipt_key(integration_receipt_root, receipt)
+                if not ok_i:
+                    c_errs.append(f"{sid} 子句 {cid}（integration）：{msg_i}")
+
+        # 3. Base-code verification (proves new assertions are not pure mocks & preserved behavior did not regress).
+        if tests:
+            if base_results is None:
+                if exempt != "Base-unverifiable":
+                    c_errs.append(f"{sid} 子句 {cid}：base 證據缺少 `test-results.json` 且無 `Base-unverifiable: {sid} <理由>`")
+            else:
+                base_statuses = {tid: (lookup_test_result(base_results, tid) or {}).get("status") for tid in tests}
+                if kind == "changes" or (kind == "rejects" and mode == "new"):
+                    if any(st in ("failed", "error") for st in base_statuses.values()):
+                        pass  # Genuine base RED observed!
+                    elif all(st == "passed" for st in base_statuses.values()):
+                        if exempt != "Already-met":
+                            c_errs.append(
+                                f"{sid} 子句 {cid}（{kind}）：base 測試全數 passed，未出現 base RED 失敗"
+                                f"（疑似純 mock 假測試或缺少 `Already-met: {sid} <理由>`）"
+                            )
+                    elif exempt != "Base-unverifiable":
+                        c_errs.append(
+                            f"{sid} 子句 {cid}（{kind}）：base `test-results.json` 狀態 {base_statuses} 未構成明確 RED 失敗"
+                            f"，且無 `Base-unverifiable: {sid} <理由>`"
+                        )
+                elif kind == "preserves" or (kind == "rejects" and mode == "preserves"):
+                    for tid, st in base_statuses.items():
+                        if st != "passed" and exempt != "Base-unverifiable":
+                            c_errs.append(
+                                f"{sid} 子句 {cid}（{kind}, mode={mode or 'preserves'}）：base 測試 {tid} 狀態為 {st!r}"
+                                f"（舊行為須原本通過，否則需 `Base-unverifiable: {sid} <理由>`）"
+                            )
+
+        clause_rows.append({"id": cid, "kind": kind, "verdict": "FAIL" if c_errs else "PASS"})
+        errs.extend(c_errs)
+
+    return clause_rows, errs
 
 
 def validate_scenario_clauses(
@@ -770,7 +1197,9 @@ def validate_scenario_clauses(
                 continue
             ast_key = (fpath, cls_name, fn_name, require_neg)
             if ast_key not in audited:
-                audited[ast_key] = audit_test_ast(fpath, cls_name, fn_name, require_negative=require_neg)
+                audited[ast_key] = audit_test_ast(
+                    fpath, cls_name, fn_name, require_negative=require_neg, repo_root=repo_root
+                )
             for msg in audited[ast_key]:
                 errs.append(f"情境 {sid} 子句 {clause['id']}：{msg}")
             reach_key = (fpath, cls_name, fn_name)

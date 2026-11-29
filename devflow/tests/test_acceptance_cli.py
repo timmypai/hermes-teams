@@ -295,6 +295,7 @@ class CheckAcceptance(Case):
         self.assertEqual(sum(p["type"] == "input_image" for p in self.decided[1][2]), 1)
 
     def test_low_probability_fails(self) -> None:
+        self.df.POLICY["decisions_acceptance_mode"] = "veto"
         self.answers = {"assertions_sufficient": 0.4}
         code, rep = self.check()
         self.assertEqual((code, self.rows(rep)["AC-1"]["verdict"]), (1, "FAIL"))
@@ -438,6 +439,7 @@ class CheckAcceptance(Case):
         self.assertEqual((code, self.rows(rep)["AC-3"]["verdict"]), (1, "FAIL"))
 
     def test_unavailable_decisions_is_unjudged_not_a_failure(self) -> None:
+        self.df.POLICY["decisions_acceptance_mode"] = "veto"
         def down(content, questions):
             raise self.df.DecisionsError("HTTP 503")
         self.df.decide = down
@@ -446,6 +448,7 @@ class CheckAcceptance(Case):
         self.assertEqual({r["verdict"] for r in rep["criteria"]}, {"UNJUDGED"})
 
     def test_unjudged_next_to_an_evidence_failure_is_still_a_failure(self) -> None:
+        self.df.POLICY["decisions_acceptance_mode"] = "veto"
         def down(content, questions):
             raise self.df.DecisionsError("HTTP 503")
         self.df.decide = down
@@ -1204,6 +1207,221 @@ class PrExemption(Case):
             asked.clear()
             self.df.judge({"title": "feat: x", "body": body}, files)
             self.assertIn("weak_exemption", asked)
+
+
+class ClauseAcceptanceRuntime(CheckAcceptance):
+    """P3 deterministic per-clause runtime verification against `test-results.json` & receipts,
+    plus advisory Decisions fallback behavior for legacy non-clause automated ACs."""
+
+    def test_default_advisory_mode_warns_without_black_box_veto_on_legacy_automated_acs(self) -> None:
+        self.assertEqual(self.df.POLICY["decisions_acceptance_mode"], "advisory")
+        # Even with 0.09/0.25 from /v1/decisions on legacy non-clause AC-1/AC-2, deterministic checks pass!
+        self.answers = {"assertions_sufficient": 0.09, "met": 0.25}
+        code, rep = self.check()
+        rows = self.rows(rep)
+        # AC-3 is [manual] so met=0.25 still fails AC-3, while AC-1 & AC-2 PASS with advisory warnings!
+        self.assertEqual((code, rows["AC-1"]["verdict"], rows["AC-2"]["verdict"], rows["AC-3"]["verdict"]),
+                         (1, "PASS", "PASS", "FAIL"))
+        self.assertEqual(rows["AC-1"]["verdict_source"], "deterministic_legacy_advisory")
+        self.assertTrue(rows["AC-1"].get("advisory"))
+
+        # Even when Decisions API raises DecisionsError, legacy automated ACs pass with advisory (not UNJUDGED).
+        def down(content, questions):
+            raise self.df.DecisionsError("HTTP 503")
+        self.df.decide = down
+        code2, rep2 = self.check()
+        rows2 = self.rows(rep2)
+        self.assertEqual((code2, rows2["AC-1"]["verdict"], rows2["AC-2"]["verdict"], rows2["AC-3"]["verdict"]),
+                         (3, "PASS", "PASS", "UNJUDGED"))
+        self.assertTrue(rows2["AC-1"].get("advisory"))
+
+    def _setup_clause_runtime_repo(self, scenarios_payload: dict, *, include_base_results: bool = True,
+                                   head_tests: dict | None = None, base_tests: dict | None = None,
+                                   integ_tests: dict | None = None, pr_body_extra: str = "",
+                                   head_receipt: dict | None = None, integ_receipt: dict | None = None) -> None:
+        self.body = (
+            "## 目標\n結構化條款驗收\n\n## 驗收\n"
+            "- AC-1 [lib] 首錯與拒絕保護\n"
+            "- AC-2 [manual] 操作者授權\n"
+        )
+        self.pr["body"] = f"Deterministic clauses.\n\nCovers: {A1S1}\n{pr_body_extra}"
+        self.ids = {"pr": [A1S1], "deploy": [], "integration": [A1S1]}
+        self.base = {A1S1: "red"}
+        self.spec = {
+            A1S1: {
+                "id": A1S1,
+                "smoke": False,
+                "description": scenarios_payload[A1S1]["description"],
+                "given": scenarios_payload[A1S1]["given"],
+                "when": scenarios_payload[A1S1]["when"],
+                "then": "；".join(c["text"] for c in scenarios_payload[A1S1]["then"]),
+            }
+        }
+        self.deploy_artifact = {
+            f"devflow-evidence-deploy-{D}-1": {"deploy-smoke.json": {"kind": "deploy-smoke", "head_sha": D, "ok": True}},
+        }
+        self.gh.contents[(".devflow/scenarios.json", H)] = scenarios_payload
+        self.gh.contents[(".devflow/scenarios.json", D)] = scenarios_payload
+        self.gh.contents[(".devflow/config.env", H)] = {
+            "content": "DEVFLOW_REQUIRE_THEN_CLAUSES=true\n",
+            "encoding": "utf-8",
+        }
+        self.gh.contents[(".devflow/config.env", D)] = {
+            "content": "DEVFLOW_REQUIRE_THEN_CLAUSES=true\n",
+            "encoding": "utf-8",
+        }
+
+        default_head = {
+            "tests/test_diag.py::DiagTests::test_first_failure": {"status": "passed"},
+            "tests/test_diag.py::DiagTests::test_reject_new": {"status": "passed"},
+            "tests/test_diag.py::DiagTests::test_reject_preserve": {"status": "passed"},
+        }
+        default_base = {
+            "tests/test_diag.py::DiagTests::test_first_failure": {"status": "failed"},
+            "tests/test_diag.py::DiagTests::test_reject_new": {"status": "failed"},
+            "tests/test_diag.py::DiagTests::test_reject_preserve": {"status": "passed"},
+        }
+        ht = head_tests if head_tests is not None else default_head
+        bt = base_tests if base_tests is not None else default_base
+        it = integ_tests if integ_tests is not None else dict(ht)
+
+        orig_materialize = self.materialize
+
+        def mat() -> None:
+            orig_materialize()
+            pr_id, int_id = self.pr_run["id"], self.integ_run["id"]
+            pr_art = self.gh.artifacts[pr_id][f"devflow-evidence-pr-{H}-1"]
+            pr_ident = pr_art["acceptance.json"]["identity"]
+            pr_art["test-results.json"] = {"version": 1, "kind": "pr", "identity": pr_ident, "tests": ht}
+            if head_receipt is not None:
+                pr_art["receipts.json"] = head_receipt
+            base_art = self.gh.artifacts[pr_id][f"devflow-evidence-base-{H}-1"]
+            if include_base_results:
+                base_art["test-results.json"] = {
+                    "version": 1, "kind": "base", "identity": base_art["acceptance.json"]["identity"], "tests": bt
+                }
+            int_art = self.gh.artifacts[int_id][f"devflow-evidence-integration-{D}-1"]
+            int_art["test-results.json"] = {
+                "version": 1, "kind": "integration", "identity": int_art["acceptance.json"]["identity"], "tests": it
+            }
+            if integ_receipt is not None:
+                int_art["receipts.json"] = integ_receipt
+
+        self.materialize = mat
+
+    def test_clause_verified_acs_bypass_decisions_and_fail_closed_on_missing_mock_skip_or_receipt(self) -> None:
+        scenarios_payload = {
+            A1S1: {
+                "description": "首錯診斷與拒收保護",
+                "smoke": False,
+                "given": "既有語音通道與合成失效",
+                "when": "重放首錯並注入非法欄位",
+                "then": [
+                    {"id": "T1", "text": "新增首錯診斷", "kind": "changes",
+                     "tests": ["tests/test_diag.py::DiagTests::test_first_failure"]},
+                    {"id": "T2", "text": "拒收未知事件欄位", "kind": "rejects", "mode": "new",
+                     "tests": ["tests/test_diag.py::DiagTests::test_reject_new"]},
+                    {"id": "T3", "text": "保留既有越權拒絕", "kind": "rejects", "mode": "preserves",
+                     "tests": ["tests/test_diag.py::DiagTests::test_reject_preserve"]},
+                    {"id": "T4", "text": "維持原有行為收據", "kind": "preserves",
+                     "receipt": {"file": "receipts.json", "key": "behavior"}},
+                ],
+            }
+        }
+        # Even when Decisions returns 0.0 / throws, clause-verified AC-1 PASSES with ZERO calls for AC-1!
+        self.answers = {"assertions_sufficient": 0.0, "met": 0.95}
+        self._setup_clause_runtime_repo(
+            scenarios_payload,
+            head_receipt={"behavior": ["ok"]},
+            integ_receipt={"behavior": ["ok"]},
+        )
+        code, rep = self.check()
+        self.assertEqual(code, 0, rep)
+        rows = self.rows(rep)
+        self.assertEqual(rows["AC-1"]["verdict"], "PASS")
+        self.assertEqual(rows["AC-1"]["verdict_source"], "deterministic_clauses")
+        self.assertEqual([ac for ac, _, _ in self.decided], ["AC-2"])  # AC-1 NEVER called Decisions!
+
+        # 1) Skipped test in head fails closed!
+        self._setup_clause_runtime_repo(
+            scenarios_payload,
+            head_tests={
+                "tests/test_diag.py::DiagTests::test_first_failure": {"status": "skipped"},
+                "tests/test_diag.py::DiagTests::test_reject_new": {"status": "passed"},
+                "tests/test_diag.py::DiagTests::test_reject_preserve": {"status": "passed"},
+            },
+            head_receipt={"behavior": ["ok"]},
+            integ_receipt={"behavior": ["ok"]},
+        )
+        code_skip, rep_skip = self.check()
+        self.assertEqual(code_skip, 1)
+        self.assertTrue(any("不可跳過" in r for r in self.rows(rep_skip)["AC-1"]["reasons"]), rep_skip)
+
+        # 2) Pure-mock test passing on base WITHOUT Already-met fails closed!
+        self._setup_clause_runtime_repo(
+            scenarios_payload,
+            base_tests={
+                "tests/test_diag.py::DiagTests::test_first_failure": {"status": "passed"},
+                "tests/test_diag.py::DiagTests::test_reject_new": {"status": "failed"},
+                "tests/test_diag.py::DiagTests::test_reject_preserve": {"status": "passed"},
+            },
+            head_receipt={"behavior": ["ok"]},
+            integ_receipt={"behavior": ["ok"]},
+        )
+        code_mock, rep_mock = self.check()
+        self.assertEqual(code_mock, 1)
+        self.assertTrue(any("base RED" in r for r in self.rows(rep_mock)["AC-1"]["reasons"]), rep_mock)
+
+        # 3) `rejects` with mode="preserves" failing on base rejects regression/untested prior guard!
+        self._setup_clause_runtime_repo(
+            scenarios_payload,
+            base_tests={
+                "tests/test_diag.py::DiagTests::test_first_failure": {"status": "failed"},
+                "tests/test_diag.py::DiagTests::test_reject_new": {"status": "failed"},
+                "tests/test_diag.py::DiagTests::test_reject_preserve": {"status": "failed"},
+            },
+            head_receipt={"behavior": ["ok"]},
+            integ_receipt={"behavior": ["ok"]},
+        )
+        code_rpres, rep_rpres = self.check()
+        self.assertEqual(code_rpres, 1)
+        self.assertTrue(any("mode=preserves" in r for r in self.rows(rep_rpres)["AC-1"]["reasons"]), rep_rpres)
+
+        # 4) Missing / empty receipt in integration fails closed!
+        self._setup_clause_runtime_repo(
+            scenarios_payload,
+            head_receipt={"behavior": ["ok"]},
+            integ_receipt={"behavior": []},
+        )
+        code_rcpt, rep_rcpt = self.check()
+        self.assertEqual(code_rcpt, 1)
+        self.assertTrue(any("receipts.json" in r and "空值" in r for r in self.rows(rep_rcpt)["AC-1"]["reasons"]), rep_rcpt)
+
+        # 5) Manual clause requires explicit Approved-manual line (>= 10 char reason)!
+        scenarios_manual = {
+            A1S1: {
+                "description": "含人工子句",
+                "smoke": False,
+                "given": "既有語音通道",
+                "when": "執行驗證",
+                "then": [
+                    {"id": "T1", "text": "新增首錯診斷", "kind": "changes",
+                     "tests": ["tests/test_diag.py::DiagTests::test_first_failure"]},
+                    {"id": "T2", "text": "真人遠端可聽見語音", "kind": "manual"},
+                ],
+            }
+        }
+        self._setup_clause_runtime_repo(scenarios_manual)
+        code_m0, rep_m0 = self.check()
+        self.assertEqual(code_m0, 1)
+        self.assertTrue(any("Approved-manual:" in r for r in self.rows(rep_m0)["AC-1"]["reasons"]), rep_m0)
+
+        self._setup_clause_runtime_repo(
+            scenarios_manual,
+            pr_body_extra=f"Approved-manual: {A1S1}/T2 真人通話已聽到 B 回覆語音且無迴音干擾\n",
+        )
+        code_m1, rep_m1 = self.check()
+        self.assertEqual(code_m1, 0, rep_m1)
 
 
 if __name__ == "__main__":
