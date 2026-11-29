@@ -323,15 +323,20 @@ class UnifiedDeployAndManualOnly(unittest.TestCase):
         }))
         self.df = load_devflow(self.root)
 
-    def test_repo_deploys_unified_across_policy_standard_cli_and_deploy_sh(self) -> None:
+    def test_repo_deploy_setting_controls_required_standard_files_and_deploy_sh(self) -> None:
+        config = self.repo_dir / ".devflow" / "config.env"
         for val, want in (("false", False), ("FALSE", False), ("0", False), ("no", False), ("NO", False),
                           ("off", False), ("OFF", False), ("true", True), ("1", True), ("", False)):
-            cfg = {"DEVFLOW_DEPLOY": val} if val != "" else {}
-            self.assertEqual(self.df.policy_lib.repo_deploys(cfg), want, val)
-            req = self.df.standard_lib.required_standard_files(cfg)
-            self.assertEqual(".github/workflows/deploy.yml" in req, want, val)
-            (self.repo_dir / ".devflow" / "config.env").write_text(f"DEVFLOW_DEPLOY={val}\n" if val else "", encoding="utf-8")
-            self.assertEqual(self.df.repo_deploys("b"), want, val)
+            with self.subTest(value=val):
+                config.write_text(f"DEVFLOW_DEPLOY={val}\n" if val else "", encoding="utf-8")
+                cfg = self.df.policy_lib.load_repo_config(self.repo_dir)
+                self.assertEqual(self.df.policy_lib.repo_deploys(cfg), want)
+                req = self.df.standard_lib.required_standard_files(cfg)
+                self.assertEqual(".github/workflows/deploy.yml" in req, want)
+
+        config.write_text("DEVFLOW_DEPLOY=typo\n", encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "DEVFLOW_DEPLOY"):
+            self.df.standard_lib.required_standard_files(self.df.policy_lib.load_repo_config(self.repo_dir))
 
         # Exercise actual canonical deploy.sh against every supported disabled value (and quoted/padded variants).
         for cfg_line in ("false", "FALSE", "0", "no", "NO", "off", "OFF", '" 0 "', "' off '"):
@@ -351,19 +356,24 @@ class UnifiedDeployAndManualOnly(unittest.TestCase):
                     capture_output=True,
                 )
                 self.assertNotEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                self.assertIn("not deployed", proc.stderr)
                 self.assertFalse((work / ".devflow/evidence/deployment.json").exists())
 
     def test_ship_merge_reports_deploy_enabled_without_claiming_it_was_deployed(self) -> None:
-        (self.repo_dir / ".devflow" / "config.env").write_text(
-            "DEVFLOW_DEPLOY=true\n", encoding="utf-8"
-        )
+        # The merged commit, not this checkout's config, determines the reported setting.
+        (self.repo_dir / ".devflow" / "config.env").write_text("DEVFLOW_DEPLOY=false\n", encoding="utf-8")
         f = Fake(self.df)
         for name in ("pr_meta", "run", "pr_reviews"):
             setattr(self.df, name, getattr(f, name))
         self.df.pr_files = lambda repo, n: f.files
-        self.df.gh_login = lambda role: {"reviewer": "rev", "builder": "bob"}[role]
         self.df.decide = lambda content, qs: {q["name"]: {"probability": 0.05} for q in qs}
         self.df.deploy_readiness = lambda slug: []
+
+        def merged_config(repo, ref, path):
+            self.assertEqual((repo, ref, path), (REPO, f.pr["mergeCommit"]["oid"], ".devflow/config.env"))
+            return "DEVFLOW_DEPLOY=true\n"
+
+        self.df.branch_file = merged_config
         buf = io.StringIO()
         with redirect_stdout(buf):
             self.df.cmd_ship_merge(SimpleNamespace(board="b", pr=7))

@@ -48,6 +48,10 @@ class ConstraintDagBoundaries(unittest.TestCase):
         )
         self.root = _make_board_root("devflow-cdag-root-", self.repo_dir)
         self.addCleanup(shutil.rmtree, self.root, ignore_errors=True)
+        # These DAG cases exercise deterministic planning, not semantic risk judgment.
+        (self.root / "config.json").write_text(
+            json.dumps({"policy": {"plan_risk_mode": "off"}}), encoding="utf-8"
+        )
         self.df = load_devflow(self.root)
 
     def _epic(self, header: str = "", *, with_scenarios: bool = False) -> dict:
@@ -374,7 +378,6 @@ class ConstraintDagBoundaries(unittest.TestCase):
         orig_plan_cards = self.df.plan_cards
         orig_tick_prs = self.df.tick_prs
         orig_release_held = self.df.release_held
-        orig_release_adv = self.df.release_rate_limited_advisors
         orig_route_q = self.df.route_questions
         orig_run = self.df.run
         orig_repair = self.df.repair_bodies
@@ -383,7 +386,6 @@ class ConstraintDagBoundaries(unittest.TestCase):
         self.addCleanup(setattr, self.df, "plan_cards", orig_plan_cards)
         self.addCleanup(setattr, self.df, "tick_prs", orig_tick_prs)
         self.addCleanup(setattr, self.df, "release_held", orig_release_held)
-        self.addCleanup(setattr, self.df, "release_rate_limited_advisors", orig_release_adv)
         self.addCleanup(setattr, self.df, "route_questions", orig_route_q)
         self.addCleanup(setattr, self.df, "run", orig_run)
         self.addCleanup(setattr, self.df, "repair_bodies", orig_repair)
@@ -425,7 +427,6 @@ class ConstraintDagBoundaries(unittest.TestCase):
         self.df.plan_cards = lambda board, eid: active_plan
         self.df.tick_prs = lambda *a: False
         self.df.release_held = lambda *a: None
-        self.df.release_rate_limited_advisors = lambda *a: False
         self.df.route_questions = lambda *a: False
         self.df.repair_bodies = lambda *a: []
         self.df.readiness_rules = lambda *a: []
@@ -487,7 +488,6 @@ class ConstraintDagBoundaries(unittest.TestCase):
         orig_plan_cards = self.df.plan_cards
         orig_tick_prs = self.df.tick_prs
         orig_release_held = self.df.release_held
-        orig_release_adv = self.df.release_rate_limited_advisors
         orig_route_q = self.df.route_questions
         orig_run = self.df.run
         orig_repair = self.df.repair_bodies
@@ -496,7 +496,6 @@ class ConstraintDagBoundaries(unittest.TestCase):
         self.addCleanup(setattr, self.df, "plan_cards", orig_plan_cards)
         self.addCleanup(setattr, self.df, "tick_prs", orig_tick_prs)
         self.addCleanup(setattr, self.df, "release_held", orig_release_held)
-        self.addCleanup(setattr, self.df, "release_rate_limited_advisors", orig_release_adv)
         self.addCleanup(setattr, self.df, "route_questions", orig_route_q)
         self.addCleanup(setattr, self.df, "run", orig_run)
         self.addCleanup(setattr, self.df, "repair_bodies", orig_repair)
@@ -543,7 +542,6 @@ class ConstraintDagBoundaries(unittest.TestCase):
         self.df.plan_cards = lambda board, eid: {k: v for k, v in active_plan.items() if v.get("status") != "archived"}
         self.df.tick_prs = lambda *a: False
         self.df.release_held = lambda *a: None
-        self.df.release_rate_limited_advisors = lambda *a: False
         self.df.route_questions = lambda *a: False
         self.df.repair_bodies = lambda *a: []
         self.df.readiness_rules = lambda *a: []
@@ -552,12 +550,14 @@ class ConstraintDagBoundaries(unittest.TestCase):
         st: dict = {}
         self.assertFalse(self.df.tick_board("b", st))
         self.assertEqual(len(created), 1)
+        self.assertIn("AC-2 沒有任何卡片負責", active_plan["t_adj00001"]["body"])
         self.assertEqual(archived, [])
 
         # Second tick with t_adj00001 live in active_plan: must stay open (0 archives, 0 duplicates).
         self.assertFalse(self.df.tick_board("b", st))
         self.assertEqual(archived, [])
         self.assertEqual(len(created), 1)
+        self.assertEqual(active_plan["t_adj00001"]["status"], "ready")
 
 
 class ObsoleteHooksCleanup(unittest.TestCase):

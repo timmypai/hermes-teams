@@ -14,7 +14,7 @@ from contextlib import closing, redirect_stdout
 from pathlib import Path
 from types import SimpleNamespace
 
-from test_judgment import KIT, REPO, load_devflow
+from test_judgment import KIT, REPO, Fake, load_devflow
 from test_kanban_writes import native_interpreter
 
 if str(KIT) not in sys.path:
@@ -344,6 +344,8 @@ class DoctorDeployPolicyErrorTests(unittest.TestCase):
             encoding="utf-8",
         )
         df = load_devflow(root)
+        df.run = Fake(df).run
+        df.standard_lib.sync_standard_files(repo, df.TEMPLATE, repo_cfg=policy_lib.load_repo_config(repo))
         df.binding_plan = lambda slug: ({"id": "p_1"}, [], [])
         df.deploy_readiness = lambda slug: []
 
@@ -352,6 +354,8 @@ class DoctorDeployPolicyErrorTests(unittest.TestCase):
             df.cmd_repo_doctor(SimpleNamespace(slug="b"))
         self.assertEqual(cm.exception.code, 1)
         rep = json.loads(buf.getvalue().strip().splitlines()[-1])
+        self.assertTrue(rep["standard_delivery"]["ok"])
+        self.assertTrue(rep["judgment_token_isolated"])
         self.assertEqual(rep["agents_md_warnings"][0]["severity"], "error")
 
 

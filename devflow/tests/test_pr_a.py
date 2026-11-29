@@ -37,7 +37,6 @@ class UnifiedTrustAndHumanApproval(unittest.TestCase):
         for name in ("pr_meta", "decide", "run", "kanban", "resume", "pr_reviews"):
             setattr(self.df, name, getattr(self.f, name))
         self.df.pr_files = lambda repo, n: self.f.files
-        self.df.gh_login = lambda role: {"reviewer": "rev", "builder": "bob"}[role]
         self.df.deploy_readiness = lambda slug: []
 
     def test_unified_trust_covers_config_env_and_deploy_hooks_while_keeping_verify_sh_open(self) -> None:
@@ -181,10 +180,10 @@ class UnifiedTrustAndHumanApproval(unittest.TestCase):
         with closing(sqlite3.connect(db)) as c, c:
             c.executescript("""
                 CREATE TABLE tasks (id TEXT PRIMARY KEY, title TEXT, body TEXT, status TEXT,
-                    completion_contract TEXT, goal_mode INTEGER DEFAULT 1);
+                    completion_contract TEXT, goal_mode INTEGER DEFAULT 1, block_kind TEXT);
             """)
-            c.execute("INSERT INTO tasks VALUES (?,?,?,?,?,1)", ("t_ep1", "[EPIC] e", epic_body, "todo", None))
-            c.execute("INSERT INTO tasks VALUES (?,?,?,?,?,1)",
+            c.execute("INSERT INTO tasks VALUES (?,?,?,?,?,1,NULL)", ("t_ep1", "[EPIC] e", epic_body, "todo", None))
+            c.execute("INSERT INTO tasks VALUES (?,?,?,?,?,1,NULL)",
                       ("t_dev1", "[OPS] cfg", "Allowed-Scope: .devflow/config.env\nEPIC: t_ep1\n", "review", f"https://github.com/{REPO}/pull/7"))
         self.f.files = [{"filename": ".devflow/config.env", "status": "modified", "patch": "+DEVFLOW_PORT=18101"}]
         self.df.branch_file = lambda repo, ref, path: "DEVFLOW_PORT=18101\n" if path == ".devflow/config.env" else None
@@ -260,7 +259,6 @@ class PlanRiskModeBehavior(unittest.TestCase):
         for name in ("pr_meta", "run", "pr_reviews"):
             setattr(self.df, name, getattr(f, name))
         self.df.pr_files = lambda repo, n: f.files
-        self.df.gh_login = lambda role: {"reviewer": "rev", "builder": "bob"}[role]
         self.df.decide = lambda content, qs: {
             q["name"]: {"probability": 0.9 if q["name"] == "scope_creep" else 0.05} for q in qs
         }
@@ -417,7 +415,11 @@ class PlanRiskModeBehavior(unittest.TestCase):
         with closing(sqlite3.connect(db)) as c, c:
             c.execute("UPDATE tasks SET status = 'todo', block_kind = NULL WHERE id = 't_ep1'")
             c.execute("UPDATE tasks SET status = 'ready', block_kind = NULL WHERE id = 't_sh1'")
-            c.execute("INSERT INTO tasks VALUES (?,?,?,?,?,?,?,?,?,?,?,?)", (
+            c.execute("""
+                INSERT INTO tasks (id, title, body, status, assignee, workspace_kind, workspace_path,
+                                   completion_contract, created_by, result, goal_mode, block_kind)
+                VALUES (?,?,?,?,?,?,?,?,?,?,?,?)
+            """, (
                 "t_dev2", "[DEV] extra unrequested subsystem",
                 f"## 目標\n額外功能\n## 本卡完成\n{self.df.DONE_TEXT}\n## 驗收\n覆蓋：AC-1\nEPIC: t_ep1\n",
                 "ready", "developer", "worktree", str(self.root / "repo"), None, "orchestrator", None, 1, None,
@@ -454,14 +456,14 @@ class PlanRiskModeBehavior(unittest.TestCase):
             self.df.cmd_approve_plan(SimpleNamespace(board="b", epic="t_ep1", plan_hash=rhash2, note="stale"))
         self.assertEqual(cm_stale_approve.exception.code, 1)
 
-        # A worker-editable EPIC directive does not change the hash or authorize it.
+        # Editing the EPIC body changes the reviewed plan, but its text cannot authorize the new hash.
         live_cards = self.df.plan_cards("b", "t_ep1")
         live_hash = self.df.plan_risk_fingerprint("t_ep1", live_cards, self.df.load_plan_risk_state()["b/t_ep1"]["gating"])
         with closing(sqlite3.connect(db)) as c, c:
             c.execute("UPDATE tasks SET body = body || ? WHERE id = 't_ep1'",
                       (f"\n## 使用者決定\n- 核准計畫風險：t_ep1 {live_hash}\n",))
         live_cards_after = self.df.plan_cards("b", "t_ep1")
-        self.assertEqual(
+        self.assertNotEqual(
             self.df.plan_risk_fingerprint("t_ep1", live_cards_after, self.df.load_plan_risk_state()["b/t_ep1"]["gating"]),
             live_hash,
         )
@@ -470,6 +472,8 @@ class PlanRiskModeBehavior(unittest.TestCase):
             self.df.cmd_ship_merge(SimpleNamespace(board="b", pr=7))
         self.assertEqual(cm_directive.exception.code, 7)
         self.assertFalse(json.loads(buf_dir_ok.getvalue())["merged"])
+        self.assertTrue(json.loads(buf_dir_ok.getvalue())["plan_risk_blocked"])
+        self.assertEqual(f.merges, [])
 
         # 5c. Stale `plan_risk_holds` bookkeeping MUST NEVER release a [SHIP] blocked on an UNRELATED dependency!
         resumed.clear()
@@ -593,7 +597,6 @@ class PlanRiskModeBehavior(unittest.TestCase):
         for name in ("pr_meta", "run", "pr_reviews"):
             setattr(self.df, name, getattr(f, name))
         self.df.pr_files = lambda repo, n: f.files
-        self.df.gh_login = lambda role: {"reviewer": "rev", "builder": "bob"}[role]
         self.df.decide = lambda content, qs: {q["name"]: {"probability": 0.05} for q in qs}
 
         db = self.root / "data" / "kanban" / "boards" / "b" / "kanban.db"

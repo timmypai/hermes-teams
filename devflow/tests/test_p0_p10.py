@@ -35,7 +35,7 @@ class PolicyAndNoHardcode(unittest.TestCase):
         roles = json.loads((KIT / "roles.json").read_text(encoding="utf-8"))
         # No hardcoded public IPv4 in host.ssh
         self.assertEqual((roles.get("host") or {}).get("ssh"), "")
-        self.assertEqual(roles["profile_config"]["fallback_providers"], "[]")
+        self.assertEqual(roles["fallback_providers"], [])
         self.assertEqual(roles["policy"]["plan_risk_mode"], "needs_input")
         # Worker budgets must be bounded (not null / 400 / 3600)
         wc = roles["worker_config"]
@@ -104,7 +104,6 @@ class ScopeAndPrGoalAlignment(unittest.TestCase):
         for name in ("pr_meta", "decide", "run", "kanban", "resume", "pr_reviews"):
             setattr(self.df, name, getattr(self.f, name))
         self.df.pr_files = lambda repo, n: self.f.files
-        self.df.gh_login = lambda role: {"reviewer": "rev", "builder": "bob"}[role]
         self.df.deploy_readiness = lambda slug: []
 
     def _seed_board_db(self, *, card_body: str, epic_body: str, cr_events: int = 0) -> None:
@@ -222,6 +221,7 @@ class ScopeAndPrGoalAlignment(unittest.TestCase):
             return orig_run(cmd, gh=gh, **kw)
 
         self.df.run = spy_run
+        self.assertEqual(self.df.judgment_identity(), ("judgment", str(override), True))
         self.df.publish(rec, "ok")
         self.assertEqual(gh_calls[-1], "judgment")
 
@@ -996,7 +996,6 @@ class StandardDeliveryAndStability(unittest.TestCase):
         for name in ("pr_meta", "decide", "run", "kanban", "resume", "pr_reviews"):
             setattr(self.df, name, getattr(f, name))
         self.df.pr_files = lambda repo, n: f.files
-        self.df.gh_login = lambda role: {"reviewer": "rev", "builder": "bob"}[role]
         self.df.deploy_readiness = lambda slug: []
 
         # 1. No prior judgment + API 503: gate, cmd_check_pr, cmd_ship_merge, tick_prs all fail closed cleanly

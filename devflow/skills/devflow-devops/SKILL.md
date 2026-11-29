@@ -15,27 +15,9 @@ metadata:
 - PR／整合 CI 與 `repro.yml` 在 GitHub-hosted 隔離環境跑，證明原生 lint/test、規則與教訓、head/base 情境和同版整合行為（見 README「驗收證據鏈」）。正式 runner 不執行一般 AC 或 smoke。
 - `deploy.yml` 與 `operate.yml` 只用受保護環境的指定 runner；各自綁定 `expected_sha` 與本次核准，不由 merge 自動觸發。部署的 `deployment.json` 只證明版本／映像／健康讀回；正式 UI 操作 artifact 只證明本次操作。
 - 每個 repo 一個 runner（`devflow-runner@<owner>__<repo>`），由 `devflow runner request` 透過主機的 path unit 自動註冊。
-- 服務只綁 `127.0.0.1:<DEVFLOW_PORT>`；對外公開（Cloudflare 等）需使用者另外決定。
-- App 秘密：GitHub Secret `DEVFLOW_APP_ENV`（dotenv 內容）→ 部署時寫成 `deploy/.env`。
 
-## 2. repo 契約（`$DEVFLOW_ROOT/templates/repo/`）
-| 檔案 | 用途 |
-|---|---|
-| `.devflow/config.env` | `DEVFLOW_APP`、`DEVFLOW_PORT`（主機埠）、`DEVFLOW_APP_PORT`（容器埠）、`DEVFLOW_SERVICE`（compose 服務名）、`DEVFLOW_HEALTH_PATH`、`DEVFLOW_DEPLOY` |
-| `.devflow/quality.sh`、`.devflow/test.sh` | 依 `.devflow/config.env` 的 `DEVFLOW_LINT_CMD`、`DEVFLOW_TEST_CMD` 執行原生 lint、實際測試（寫 `$DEVFLOW_JUNIT`）。無命令不通過 |
-| `.devflow/verify.sh` | 在 PR／整合 CI 跑實際產品情境，證據與 `acceptance.json` 寫到 `.devflow/evidence/`；不在部署主機跑 |
-| `.devflow/acceptance.py` | 情境事件 → `acceptance.json`／`acceptance-matrix.md`；`gate`（head）與 `classify-base`（base 紅綠判定） |
-| `.devflow/verify-base.sh` | PR 的 base 紅綠證明（ci.yml `verify-base` job） |
-| `.devflow/up.sh` | CI 用：以 `deploy/compose.yml` 起服務並提供 verify 環境 |
-| `.devflow/playwright.sh` + `.devflow/ui/`（`--ui`） | UI／API 情境：在 Playwright 官方映像內跑 `ac.ts` 的 `scenario()`，`ui` 情境截圖到 `shots/` |
-| `.devflow/operate.sh` + `.devflow/ui/ops/<op>.spec.ts` | Hermes 自己操作正式服務的畫面（`operate.yml`，§5）；範例 `ops/look.spec.ts`（唯讀：開一頁、截圖、回報文字） |
-| `.devflow/deploy.sh` | 部署、讀回目標容器版本／映像／健康、失敗採證與回滾 |
-| `.devflow/capture.sh`、`.devflow/redact.py` | 唯讀採證：容器清單、`State`（退出碼、OOM、健康、重啟次數）、限時 log、健康探測、主機磁碟/記憶體；以 `deploy/.env` 的值與常見樣式遮罩秘密，遮罩失敗就刪 log |
-| `deploy/compose.yml` | 服務定義；`image: ${DEVFLOW_IMAGE}` + `build` |
-| `.devflow/check.sh`、`check.py`、`rules/*.toml`、`lessons/` | 必過的規則與教訓檢查（CI `check` job，在 `devflow-ci` 的 needs）：每條規則先用自己的錯誤範例自測，再掃描追蹤中的檔案；豁免必須引用存在的教訓 |
-| `.github/workflows/` | `ci.yml` 的 `devflow-ci` 匯總原生 lint、test、rules、verify（PR 另有 verify-base）；`deploy.yml` 手動部署；`repro.yml` 隔離重現；`operate.yml` 是另行授權的正式操作；`quality.yml` 的 `metrics` 只供參考 |
-
-在授權 worktree 用 `devflow contract <slug> .` 補缺檔；先比對 repo 強制政策再以 `--sync-standard` 對齊公版，不覆蓋較嚴准入規定。服務需明定名稱、埠、唯讀 2xx 健康路徑，映像需帶 `org.opencontainers.image.revision=$DEVFLOW_SOURCE_SHA`（自訂 `.devflow/deploy-build.sh` 也必須保留）。`DEVFLOW_RELEASE_FILES` 列必要的回滾設定。部署才設 `DEVFLOW_DEPLOY=true`；repo variable `DEVFLOW_DEPLOY_ENVIRONMENT` 指向既有受保護環境，配置可核對的獨立 required reviewers。不部署設 false。
+## 2. Repo 契約
+接入或修改交付時，讀 [公版契約對照](operations-reference.md#接入公版契約對照)。只在已授權 worktree 跑 `devflow contract <slug> .`；`--sync-standard` 不覆蓋 repo 較嚴政策。只有需要部署的 repo 才啟用 `DEVFLOW_DEPLOY`，並配置受保護環境及可核對的獨立 reviewer。
 
 ## 3. 接入 repo（`[OPS]` 卡，或 Hermes 直接要求）
 1. 核對 repo 身分、強制政策與授權範圍。`devflow repo add OWNER/REPO` 涉及 clone、協作者權限與 runner 申請；未另授權 runner 時用 `--no-runner`，缺平台權限不借身分。
@@ -77,16 +59,7 @@ metadata:
 7. 按實際結果交接：`devflow check handoff` 核對 schema；已合併的交 `merged_sha`、`integration_sha`、`integration_run_url`，未出貨交 `shipped: false`、`reason`。只有實際部署且讀回通過才記 `deploy_sha`、`deploy_run_url`、`image_id`、`health` 與部署 artifact。有要求但未部署、部署失敗／已回滾、AC 未通過都分開說明。成功 dispatch、停止或跳過的 job、單次健康探測都不是版本或行為證據。
 
 ## 5. 正式服務的 UI 操作由你做，不交給使用者
-有具體授權的正式操作才用 `operate.yml`，也必須由對應受保護環境批准本次 SHA 和 run。只執行 default branch 該 SHA 已審查的腳本；缺授權就停止。結果不是部署或 AC 證據：
-```bash
-devflow operate <slug> look --arg path=/login     # 唯讀看一頁：result.text + 截圖
-devflow operate <slug> <op> --arg key=value       # repo 裡的 .devflow/ui/ops/<op>.spec.ts
-```
-- 輸出 JSON：`conclusion`、`result`（腳本寫的結果）、`images`（截圖路徑）、`failures`、`run`。用 `vision_analyze` 看截圖確認畫面真的是預期結果，不只看 `conclusion`。結束碼非 0 = 操作失敗：看 `failures` 與截圖。
-- 只執行授權時預設分支該 SHA 上已審查的腳本。`[SHIP]` 不為缺少操作腳本／功能而連續增建上游卡；缺少必要操作時記錄 `followups`，交 orchestrator 調整，不能把未執行的必要操作交接為完成或已部署。
-- 秘密（管理密碼等）在 repo secret `DEVFLOW_OPS_ENV`（dotenv）。先用 `gh secret list -R <repo>` 看名稱（不讀值）；沒有 → `kanban_block(kind="capability")`，第一行 `問題：請你在 GitHub 為 <repo> 設 secret DEVFLOW_OPS_ENV（一行 ADMIN_PASSWORD=<管理密碼>），做完回覆「完成」？選項：A 已完成 / B 暫緩（建議 A）`（使用者自己動手的題型，見 `devflow` 推進規則），不要在聊天收密碼。重跑後第一件事重查名稱；仍沒有就照實說明後再 block，題目寫明「上次回覆後仍未看到 DEVFLOW_OPS_ENV」。`--arg` 會出現在 run 的 inputs，不放秘密。
-- 會寫入正式資料的操作須有該目標、該版本、該動作的具體授權及本次 environment 核准；卡片／EPIC 自述不是授權。不可回復操作先向有權者確認。
-- 只有使用者本人才做得到的事才問他：本人在場、說話或聽到、明確同意、他自己帳號的登入或 MFA、只有他有的資料（例如會議要排在哪一天）。問的時候說清楚其餘步驟由你做。
+讀 [正式 UI 操作](operations-reference.md#正式服務-ui-操作)。核對具體授權、預設分支完整 SHA、已審查腳本與對本次 run 的環境核准，再執行 `devflow operate`。看實際結果而非只看 `conclusion`；不把操作 artifact 算成部署或 AC 證據。
 
 ## 6. 失敗處理（程式問題改建卡；只有人能修的主機或權限問題才 block）
 | 狀況 | 做法 |

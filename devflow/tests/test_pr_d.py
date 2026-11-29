@@ -17,7 +17,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from local_project import install_project_checks
-from test_judgment import KIT, REPO, JudgmentCase, load_devflow
+from test_judgment import KIT, REPO, Fake, JudgmentCase, load_devflow
 
 
 def _git(repo: Path, *args: str) -> None:
@@ -235,6 +235,7 @@ class DeterministicPrFailFast(JudgmentCase):
         self.assertIsNone(self.record()["advisor"])
 
     def test_clean_diff_still_merges(self) -> None:
+        self.seed_ship_board("t_e")
         self.f.files = [{"filename": "app/ok.py", "status": "modified", "patch": "+x"}]
         code, out = self.ship()
         self.assertEqual(code, 0, out)
@@ -593,6 +594,10 @@ class DoctorAndStats(unittest.TestCase):
         root = _root("devflow-prd-doctor-root-", repo)
         self.addCleanup(shutil.rmtree, root, ignore_errors=True)
         df = load_devflow(root)
+        df.run = Fake(df).run
+        (repo / ".devflow").mkdir()
+        (repo / ".devflow" / "config.env").write_text("DEVFLOW_DEPLOY=false\n", encoding="utf-8")
+        df.standard_lib.sync_standard_files(repo, df.TEMPLATE)
         df.binding_plan = lambda slug: ({"id": "p_1"}, [], [])
         df.deploy_readiness = lambda slug: []
         buf = io.StringIO()

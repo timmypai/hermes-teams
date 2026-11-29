@@ -320,7 +320,6 @@ class CheckAcceptance(Case):
         self.assertEqual(sum(p["type"] == "input_image" for p in self.decided[1][2]), 1)
 
     def test_low_probability_fails(self) -> None:
-        self.df.POLICY["decisions_acceptance_mode"] = "veto"
         self.answers = {"assertions_sufficient": 0.4}
         code, rep = self.check()
         self.assertEqual((code, self.rows(rep)["AC-1"]["verdict"]), (1, "FAIL"))
@@ -380,7 +379,8 @@ class CheckAcceptance(Case):
 
     def test_running_deploy_of_the_tip_waits(self) -> None:
         self.gh.runs["deploy.yml"] = [{**self.deploy_run, "status": "in_progress", "conclusion": None}]
-        self.assert_fails(["AC-1", "AC-2"], "還在 in_progress")
+        rep = self.assert_fails(["AC-1", "AC-2"], "部署 run 200 沒有已完成的 attempt")
+        self.assertEqual((rep["deploy_sha"], rep["deployment"], rep["integration_sha"]), (None, None, D), rep)
 
     def test_tip_never_deployed(self) -> None:
         self.gh.tip = "e" * 40
@@ -467,7 +467,6 @@ class CheckAcceptance(Case):
         self.assertEqual((code, self.rows(rep)["AC-3"]["verdict"]), (1, "FAIL"))
 
     def test_unavailable_decisions_is_unjudged_not_a_failure(self) -> None:
-        self.df.POLICY["decisions_acceptance_mode"] = "veto"
         def down(content, questions):
             raise self.df.DecisionsError("HTTP 503")
         self.df.decide = down
@@ -476,7 +475,6 @@ class CheckAcceptance(Case):
         self.assertEqual({r["verdict"] for r in rep["criteria"]}, {"UNJUDGED"})
 
     def test_unjudged_next_to_an_evidence_failure_is_still_a_failure(self) -> None:
-        self.df.POLICY["decisions_acceptance_mode"] = "veto"
         def down(content, questions):
             raise self.df.DecisionsError("HTTP 503")
         self.df.decide = down
@@ -1027,7 +1025,8 @@ class PlanUnjudged(Case):
         rep = self.df.check_plan("b", EPIC, advise=True, cards=cards)
         self.assertEqual(opened, [])
         self.assertIn("HTTP 500", rep["note"])
-        self.assertIn(rep["note"], rep["gating_risks"])
+        self.assertEqual(rep["gating_risks"], ["Decisions API 無法使用（計畫風險未判定）"])
+        self.assertEqual(rep["advised"], [])
 
     def test_beyond_said_is_asked_only_when_the_epic_keeps_the_users_words(self) -> None:
         asked = []
@@ -1233,30 +1232,28 @@ class PrExemption(Case):
 
 
 class ClauseAcceptanceRuntime(CheckAcceptance):
-    """P3 deterministic per-clause runtime verification against `test-results.json` & receipts,
-    plus advisory Decisions fallback behavior for legacy non-clause automated ACs."""
+    """Verify deterministic per-clause acceptance and required judgment for legacy criteria."""
 
-    def test_default_advisory_mode_warns_without_black_box_veto_on_legacy_automated_acs(self) -> None:
-        self.assertEqual(self.df.POLICY["decisions_acceptance_mode"], "advisory")
-        # Even with 0.09/0.25 from /v1/decisions on legacy non-clause AC-1/AC-2, deterministic checks pass!
+    def test_legacy_advisory_policy_does_not_bypass_required_decisions(self) -> None:
+        self.df.POLICY["decisions_acceptance_mode"] = "advisory"
         self.answers = {"assertions_sufficient": 0.09, "met": 0.25}
         code, rep = self.check()
         rows = self.rows(rep)
-        # AC-3 is [manual] so met=0.25 still fails AC-3, while AC-1 & AC-2 PASS with advisory warnings!
         self.assertEqual((code, rows["AC-1"]["verdict"], rows["AC-2"]["verdict"], rows["AC-3"]["verdict"]),
-                         (1, "PASS", "PASS", "FAIL"))
-        self.assertEqual(rows["AC-1"]["verdict_source"], "deterministic_legacy_advisory")
-        self.assertTrue(rows["AC-1"].get("advisory"))
+                         (1, "FAIL", "FAIL", "FAIL"), rep)
+        for ac in ("AC-1", "AC-2"):
+            self.assertTrue(any("assertions_sufficient=0.09" in reason for reason in rows[ac]["reasons"]), rows[ac])
+        self.assertTrue(any("met=0.25" in reason for reason in rows["AC-3"]["reasons"]), rows["AC-3"])
 
-        # Even when Decisions API raises DecisionsError, legacy automated ACs pass with advisory (not UNJUDGED).
         def down(content, questions):
             raise self.df.DecisionsError("HTTP 503")
         self.df.decide = down
         code2, rep2 = self.check()
         rows2 = self.rows(rep2)
         self.assertEqual((code2, rows2["AC-1"]["verdict"], rows2["AC-2"]["verdict"], rows2["AC-3"]["verdict"]),
-                         (3, "PASS", "PASS", "UNJUDGED"))
-        self.assertTrue(rows2["AC-1"].get("advisory"))
+                         (3, "UNJUDGED", "UNJUDGED", "UNJUDGED"), rep2)
+        for row in rows2.values():
+            self.assertTrue(any("HTTP 503" in reason for reason in row["reasons"]), row)
 
     def _setup_clause_runtime_repo(self, scenarios_payload: dict, *, include_base_results: bool = True,
                                    head_tests: dict | None = None, base_tests: dict | None = None,

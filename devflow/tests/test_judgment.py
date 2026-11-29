@@ -11,9 +11,10 @@ import io
 import json
 import os
 import shutil
+import sqlite3
 import tempfile
 import unittest
-from contextlib import redirect_stdout
+from contextlib import closing, redirect_stdout
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -145,14 +146,25 @@ class JudgmentCase(unittest.TestCase):
         (self.root / "state" / "repos.json").write_text(json.dumps(
             {"b": {"slug": "b", "repo": REPO, "path": str(self.root / "repo"), "port": 1,
                    "default_branch": "main", "contract": True}}))
+        os.environ["DEVFLOW_HERMES_DATA"] = str(self.root / "data")
+        self.addCleanup(os.environ.pop, "DEVFLOW_HERMES_DATA", None)
         self.df = load_devflow(self.root)
         self.f = Fake(self.df)
         for name in ("pr_meta", "decide", "run", "kanban", "resume", "pr_reviews"):
             setattr(self.df, name, getattr(self.f, name))
         self.df.pr_files = lambda repo, n: self.f.files
-        self.df.gh_login = lambda role: {"reviewer": "rev", "builder": "bob"}[role]
         self.channel: list[dict] = []   # deploy_readiness items; empty = channel ready
         self.df.deploy_readiness = lambda slug: self.channel
+
+    def seed_ship_board(self, epic_id: str) -> None:
+        db = self.df.BOARDS / "b" / "kanban.db"
+        db.parent.mkdir(parents=True, exist_ok=True)
+        with closing(sqlite3.connect(db)) as c, c:
+            c.execute("CREATE TABLE tasks (id TEXT PRIMARY KEY, title TEXT, body TEXT, status TEXT, block_kind TEXT)")
+            c.executemany("INSERT INTO tasks VALUES (?, ?, ?, ?, NULL)", [
+                (epic_id, "[EPIC] Ship change", "## 目標\nShip the reviewed change.", "todo"),
+                ("t_ship", "[SHIP] Merge reviewed PR", f"EPIC: {epic_id}", "running"),
+            ])
 
     def call(self, fn, env_task: str | None = "t_ship") -> tuple[int, str]:
         if env_task:
@@ -246,14 +258,20 @@ class Judge(JudgmentCase):
         rec = self.df.judgment("b", REPO, 7)
         post = self.df.run
         def newer_judged_during_post(cmd, **kw):
-            self.df.update_judgment(f"{REPO}#7", fingerprint="f" * 12, posted=[rec["head_sha"], "pending"])
+            if cmd[:4] == ["gh", "api", "-X", "POST"] and "/statuses/" in cmd[4]:
+                self.df.update_judgment(f"{REPO}#7", fingerprint="f" * 12, posted=[rec["head_sha"], "pending"])
             return post(cmd, **kw)
         self.df.run = newer_judged_during_post
         self.df.publish(rec, "ok")
+        self.assertEqual(self.f.statuses, ["success"])
         self.assertIsNone(self.record()["posted"])
 
 
 class ShipMerge(JudgmentCase):
+    def setUp(self) -> None:
+        super().setUp()
+        self.seed_ship_board("t_epic")
+
     def test_api_failure_blocks_merge_even_with_an_old_advisor_verdict(self) -> None:
         old = self.df.judgment("b", REPO, 7)
         self.df.update_judgment(f"{REPO}#7", fp=old["fingerprint"], advisor="t_adv",
@@ -446,14 +464,12 @@ class Tick(JudgmentCase):
 
     def test_advisor_verdict_handles_missing_or_unreadable_advisor_card_without_dying(self) -> None:
         """#7: unreadable [ADV] returns None safely; deleted [ADV] (absent from kanban.db) clears stale pointer."""
-        import sqlite3
-        from contextlib import closing, redirect_stderr
+        from contextlib import redirect_stderr
         self.f.answers = {"unlabeled_fix": 0.8}
         self.df.judgment("b", REPO, 7)
         self.df.update_judgment(f"{REPO}#7", advisor="t_gone")
         self.df.kanban = lambda *a: (_ for _ in ()).throw(SystemExit(1))
         # Without kanban.db (transient error), keep pointer and return None without crashing.
-        self.df.BOARDS = self.root / "boards"
         with redirect_stderr(io.StringIO()):
             self.assertIsNone(self.df.advisor_verdict("b", self.record()))
         self.assertEqual(self.record()["advisor"], "t_gone")

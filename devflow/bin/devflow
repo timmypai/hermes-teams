@@ -6650,7 +6650,14 @@ def cmd_ship_merge(a) -> None:
         finally:
             die("未合併：PR 或其卡片範圍／政策在判斷後被修改，重跑 devflow ship merge")
     ship_task_id = os.environ.get("HERMES_KANBAN_TASK")
-    if ship_epic_body := _epic_body_for_pr(e["slug"], goal_ctx):
+    try:
+        ship_epic_body = _epic_body_for_pr(e["slug"], goal_ctx)
+    except sqlite3.Error as err:
+        pending_epic = (goal_ctx["epic_id"], f"無法讀取看板資料庫以驗證計畫風險與等待狀態（{err}），已拒絕合併")
+        ship_epic_body = None
+    else:
+        pending_epic = _epic_waiting_on_user(e["slug"], goal_ctx, ship_task_id)
+    if ship_epic_body:
         ep_bad, ep_pipe = _epic_pipe_from_body(ship_epic_body)
         if ep_bad or not ep_pipe.get("valid"):
             die(f"未合併：EPIC 流程設定無效（{ep_bad or '；'.join(ep_pipe['problems'])}）")
@@ -6672,7 +6679,7 @@ def cmd_ship_merge(a) -> None:
                 ),
             }, ensure_ascii=False, indent=2))
             sys.exit(7)
-    if pending_epic := _epic_waiting_on_user(e["slug"], goal_ctx, ship_task_id):
+    if pending_epic:
         eid, ereason = pending_epic
         if ship_task_id:
             register_ship_plan_risk_hold(e["slug"], eid, ship_task_id)
