@@ -8,6 +8,9 @@ on:
     paths: ["devflow/**", "host/**", "review-kit-pr.sh", "deploy-kit.sh", ".github/workflows/devflow-kit.yml"]
 permissions:
   contents: read
+env:
+  DEVFLOW_KIT_TEST_IMAGE: ${{ vars.DEVFLOW_KIT_TEST_IMAGE }}
+  DEVFLOW_KIT_TEST_PYTHON: ${{ vars.DEVFLOW_KIT_TEST_PYTHON }}
 jobs:
   local-contracts:
     runs-on: ubuntu-latest
@@ -31,7 +34,7 @@ jobs:
           "$tools/actionlint" -config-file /tmp/actionlint.yaml devflow/templates/repo/.github/workflows/*.yml .github/workflows/devflow-kit.yml
       - name: Install project test runner
         run: |
-          python3 -m pip install --only-binary=:all: pytest==8.3.5
+          python3 -m pip install --only-binary=:all: --require-hashes -r devflow/tests/requirements-kit.txt
       - name: Local review approval and config policy (no GitHub or SSH)
         run: bash devflow/tests/review_kit_pr.sh
       - name: runner-host never follows container-planted symlinks as root
@@ -39,15 +42,8 @@ jobs:
       - name: Disposable Docker integration (health, deployed image/revision, rollback)
         run: bash devflow/tests/deploy_scenarios.sh
       - name: Select trusted, immutable test toolchain for isolated preflight
-        env:
-          IMAGE: ${{ vars.DEVFLOW_KIT_TEST_IMAGE }}
         run: |
-          if [[ $IMAGE != *@sha256:* || ! ${IMAGE##*@sha256:} =~ ^[a-f0-9]{64}$ ]]; then
-            echo 'Not run: configure DEVFLOW_KIT_TEST_IMAGE by digest (Python, pytest, git, bash and the native Hermes SDK).' >&2
-            exit 1
-          fi
-          docker pull "$IMAGE"
-          id=$(docker image inspect --format '{{.Id}}' "$IMAGE")
+          id=$(bash devflow/tests/kit_ci_image.sh)
           echo "DEVFLOW_PREFLIGHT_IMAGE=$id" >> "$GITHUB_ENV"
       - name: Real Git, SQLite, native lint and product test commands
         env:
@@ -63,24 +59,20 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
       - name: Native SDK transactions, then separate logic regressions (not deployment evidence)
-        env:
-          # Site-provided public test image with Python, pytest, git, bash and the compatible native Hermes SDK.
-          # Never point this job at an installed site, a deployment runner, or a credential-bearing volume.
-          IMAGE: ${{ vars.DEVFLOW_KIT_TEST_IMAGE }}
-          SDK_PYTHON: ${{ vars.DEVFLOW_KIT_TEST_PYTHON }}
         run: |
-          if [[ $IMAGE != *@sha256:* || ! ${IMAGE##*@sha256:} =~ ^[a-f0-9]{64}$ || $SDK_PYTHON != /* ]]; then
-            echo 'Not run: configure DEVFLOW_KIT_TEST_IMAGE (immutable digest) and DEVFLOW_KIT_TEST_PYTHON (absolute SDK interpreter).' >&2
-            exit 1
-          fi
+          image_id=$(bash devflow/tests/kit_ci_image.sh)
           for group in native regressions; do
             echo "::group::$group"
-            docker run --rm --network none --cap-drop ALL --security-opt no-new-privileges \
+            docker run --rm --pull=never --network none --cap-drop ALL --security-opt=no-new-privileges \
               --read-only --tmpfs /tmp:rw,exec,nosuid,nodev,mode=1777 \
               --user "$(id -u):$(id -g)" --volume "$GITHUB_WORKSPACE:/src:ro" --workdir /src \
-              --env HOME=/tmp --env PYTHONDONTWRITEBYTECODE=1 --env "DEVFLOW_TEST_HERMES_PY=$SDK_PYTHON" \
-              --entrypoint "$SDK_PYTHON" "$IMAGE" devflow/tests/kit_suite.py "$group"
+              --env HOME=/tmp --env HERMES_HOME=/tmp --env PYTHONDONTWRITEBYTECODE=1 \
+              --env "DEVFLOW_TEST_HERMES_PY=$DEVFLOW_KIT_TEST_PYTHON" \
+              --entrypoint "$DEVFLOW_KIT_TEST_PYTHON" "$image_id" devflow/tests/kit_suite.py "$group"
             echo "::endgroup::"
           done
   kit:

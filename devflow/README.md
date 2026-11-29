@@ -105,7 +105,7 @@ flowchart TD
 - PR 的 lesson gate：`fix:`／`revert:` 說明須有 `Lesson:` 或有理由的 `No-lesson:`。同一根因再次出現須更新原教訓。新規則要能在 base 報錯；新回歸測試用 `DEVFLOW_TEST_ONLY` 與真實 JUnit 證明指定案例在 base 為斷言失敗、head 通過，不以 error、skip 或測試收集失敗代替。顯式 `No-proof:` 需獨立審查；不能宣稱被豁免的證明已執行。
 - `check pr` 比對 scope、變更檔數、保護檔與 hash，也依 PR 內容做語意判斷。保護檔的人類核准只採 `devflow approve` 的 repo／PR／exact-head 請求記錄；計畫風險同意只採 `devflow approve-plan` 綁定該 EPIC 計畫雜湊的記錄。worker、EPIC 文字、模型或 reviewer 都不能代替操作者。判斷結果綁 head、標題與說明，未判定不換模型。`ship merge` 合併前還要重新核對同一 head 成功 CI 與獨立 reviewer 最新有效核准。
 - `devflow-judgment` 必須用獨立身分。保護檔與計畫核准由 operator 親自在受保護 runtime 記錄，要求 `operator.uid` 為相符的非 root EUID；bot 不代跑。UID 比對、不同登入與不同目錄不是 OS 權限隔離：必須防止 worker 讀其他 token、改 config 或寫 operator state，並隔離不可信 PR 程式。未具備隔離不可作可信交付，不得退回共用 builder 身分。
-- **Kit CI**：kit repo variables `DEVFLOW_KIT_TEST_IMAGE` 指定公開且受信任的 `image@sha256:<64 hex>`（含 Bash、git、Python／pytest 與相容 Hermes SDK），`DEVFLOW_KIT_TEST_PYTHON` 是映像內 SDK interpreter 的絕對路徑。缺設定就失敗，不用宿主 runtime 或取用租戶憑證代跑。`.github/workflows/devflow-kit.yml` 的本機契約與邏輯 regression（含 fixture）只驗 kit，不是已派工、真實 GitHub CI、合併、部署或產品 AC 的證據。
+- **Kit CI**：`DEVFLOW_KIT_TEST_IMAGE` 是公開可信的 `image@sha256:<64 hex>`，含 Bash、git 與相容 Hermes SDK；`DEVFLOW_KIT_TEST_PYTHON` 是 SDK interpreter 的絕對路徑。CI 從 `devflow/tests/requirements-kit.txt` 驗證 pytest wheel 雜湊後，在無網路的建置步驟加到一次性測試映像，不推送映像或使用正式憑證。缺設定就失敗。這些本機契約與邏輯回歸只驗 kit，不是已派工、合併、部署或產品 AC 的證據。
 
 **信任邊界**：共享 self-hosted runner 的 repo 與 workflow 可能接觸同一使用者的 rootless Docker；workflow 條件不是主機隔離。先讀 repo 強制安全／准入政策，不因 EPIC 沒重述便略過。若標準通道不符合該 repo 政策，停止部署而非降級。平台授權、secret、runner 與環境保護由操作者配置，不在 PR 執行環境測試。
 
