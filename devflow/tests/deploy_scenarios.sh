@@ -31,7 +31,6 @@ EOF
 export DEVFLOW_HEALTH_TRIES=3 DEVFLOW_LIVE_DIR="$W/live"
 image="devflow/$APP"
 proof=.devflow/evidence/deployment.json
-compose=(docker compose -p "devflow-$APP" -f deploy/compose.yml)
 # Keep only the test source and release inputs in the build/git contexts.
 printf '%s\n' '*' '!server' '!VERSION' '!STATUS' >.dockerignore
 printf '%s\n' 'server' '*.log' '/live*' '/deploy/.env' '/.devflow/diagnostics/' '/.devflow/evidence/' >.gitignore

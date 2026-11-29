@@ -32,6 +32,12 @@ jobs:
       - name: Install project test runner
         run: |
           python3 -m pip install --only-binary=:all: pytest==8.3.5
+      - name: Local review approval and config policy (no GitHub or SSH)
+        run: bash devflow/tests/review_kit_pr.sh
+      - name: runner-host never follows container-planted symlinks as root
+        run: bash devflow/tests/runner_host.sh
+      - name: Disposable Docker integration (health, deployed image/revision, rollback)
+        run: bash devflow/tests/deploy_scenarios.sh
       - name: Select trusted, immutable test toolchain for isolated preflight
         env:
           IMAGE: ${{ vars.DEVFLOW_KIT_TEST_IMAGE }}
@@ -51,12 +57,6 @@ jobs:
         env:
           DOCKER_HOST: unix:///var/run/docker.sock
         run: python3 devflow/tests/kit_suite.py local-regressions
-      - name: Local review approval and config policy (no GitHub or SSH)
-        run: bash devflow/tests/review_kit_pr.sh
-      - name: runner-host never follows container-planted symlinks as root
-        run: bash devflow/tests/runner_host.sh
-      - name: Disposable Docker integration (health, deployed image/revision, rollback)
-        run: bash devflow/tests/deploy_scenarios.sh
   fixture-regressions:
     runs-on: ubuntu-latest
     steps:
