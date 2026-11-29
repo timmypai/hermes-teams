@@ -1,6 +1,7 @@
 """Prompt hygiene, schema-vs-doc contract & repo AGENTS.md auditing (declarative, zero repo hardcoding)."""
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import tomllib
@@ -29,12 +30,140 @@ def scan_repo_agents_conflicts(
     return [
         {
             "id": f["id"],
+            "severity": str(f.get("severity") or "warn"),
             "file": f["file"],
             "match": f["match"],
             "detail": f["detail"],
         }
         for f in lint_engine.scan_repo(rules, root)
     ]
+
+
+def _file_sha256(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest().lower()
+
+
+def audit_managed_profile_skills(
+    profiles_dir: Path | str,
+    roles_data: dict[str, Any] | None = None,
+) -> list[dict[str, str]]:
+    """Detect active agent/curator-created or mutated skills inside managed worker profile dirs.
+
+    Purely data-driven from Hermes `.usage.json` and `.curator_ledger.jsonl` provenance + live SHA-256
+    files on disk (zero hardcoded skill names or repo slugs).
+    """
+    base = Path(profiles_dir)
+    if not base.is_dir():
+        return []
+    roles_map = (roles_data or {}).get("roles") if isinstance(roles_data, dict) else None
+    if isinstance(roles_map, dict):
+        target_roles = [
+            str(role)
+            for role, spec in sorted(roles_map.items())
+            if isinstance(spec, dict) and spec.get("worker", True)
+        ]
+    else:
+        target_roles = sorted(p.name for p in base.iterdir() if p.is_dir() and (p / "skills").is_dir())
+
+    findings: list[dict[str, str]] = []
+    for role in target_roles:
+        skills_dir = base / role / "skills"
+        if not skills_dir.is_dir():
+            continue
+
+        created_skills: set[str] = set()
+        patched_skills: set[str] = set()
+        usage_path = skills_dir / ".usage.json"
+        if usage_path.is_file():
+            try:
+                usage_raw = json.loads(usage_path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                usage_raw = {}
+            if isinstance(usage_raw, dict):
+                for sname, entry in usage_raw.items():
+                    if not isinstance(entry, dict):
+                        continue
+                    key = str(sname).strip().strip("/")
+                    if not key:
+                        continue
+                    if entry.get("created_by") or entry.get("agent_created"):
+                        created_skills.add(key)
+                    if int(entry.get("patch_count") or 0) > 0:
+                        patched_skills.add(key)
+
+        mutated_hashes: dict[str, set[str]] = {}
+        ledger_skills: set[str] = set()
+        ledger_path = skills_dir / ".curator_ledger.jsonl"
+        if ledger_path.is_file():
+            try:
+                raw_lines = ledger_path.read_text(encoding="utf-8", errors="replace").splitlines()
+            except OSError:
+                raw_lines = []
+            for raw_line in raw_lines:
+                raw_line = raw_line.strip()
+                if not raw_line:
+                    continue
+                try:
+                    ev = json.loads(raw_line)
+                except ValueError:
+                    continue
+                if not isinstance(ev, dict):
+                    continue
+                actor = str(ev.get("actor") or "").strip().lower()
+                action = str(ev.get("action") or "").strip().lower()
+                if actor not in ("agent", "curator") or action not in ("create", "patch", "write_file", "edit"):
+                    continue
+                sname = str(ev.get("skill") or "").strip().strip("/")
+                if not sname:
+                    continue
+                ledger_skills.add(sname)
+                after_items = ev.get("after") or []
+                if isinstance(after_items, list):
+                    for item in after_items:
+                        if not isinstance(item, dict):
+                            continue
+                        sha = str(item.get("sha256") or "").strip().lower()
+                        if sha:
+                            mutated_hashes.setdefault(sname, set()).add(sha)
+
+        for sm in sorted(skills_dir.rglob("SKILL.md")):
+            rel_sm = sm.relative_to(skills_dir)
+            if any(part.startswith(".") for part in rel_sm.parts):
+                continue
+            skill_rel = rel_sm.parent.as_posix()
+            if not skill_rel or skill_rel == ".":
+                continue
+            skill_dir = sm.parent
+
+            reason: str | None = None
+            if skill_rel in created_skills:
+                reason = "由 agent/learn 自建之私有 skill"
+            else:
+                hashes_for_skill = mutated_hashes.get(skill_rel) or set()
+                if hashes_for_skill:
+                    for fp in sorted(skill_dir.rglob("*")):
+                        if not fp.is_file() or any(part.startswith(".") for part in fp.relative_to(skills_dir).parts):
+                            continue
+                        if _file_sha256(fp) in hashes_for_skill:
+                            reason = "含尚未還原之 agent/curator 修改內容"
+                            break
+                elif skill_rel in patched_skills or skill_rel in ledger_skills:
+                    reason = "由 agent/curator 建立或修改之 skill（無 hash 記錄可確認還原）"
+
+            if reason:
+                findings.append(
+                    {
+                        "role": role,
+                        "skill": skill_rel,
+                        "path": str(sm),
+                        "detail": f"受控角色 {role} 的私有技能 `{skill_rel}` {reason}，可能覆寫版控 devflow-* 流程",
+                    }
+                )
+    return findings
 
 
 def role_auto_load_chars(kit_root: Path, roles_data: dict[str, Any] | None = None) -> dict[str, int]:

@@ -473,7 +473,8 @@ def cmd_repo_doctor(a) -> None:
         else:
             std_delivery = {"ok": True, "checked": [], "missing": [], "drifted": [], "custom_allowed": False, "findings": []}
         agents_warnings = prompt_audit.scan_repo_agents_conflicts(repo_dir)
-        bad |= state != "ok" or not ready or not std_delivery["ok"]
+        agents_errors = [w for w in agents_warnings if w.get("severity") == "error"]
+        bad |= state != "ok" or not ready or not std_delivery["ok"] or bool(agents_errors)
         print(json.dumps({"slug": slug, "state": state, "project": project and project["id"],
                           "actions": actions, "problems": problems, "deploy_ready": ready, "deploy": deploy,
                           "standard_delivery": std_delivery,
@@ -1369,6 +1370,23 @@ def post_handoff_card_problems(kind: str | None, body: str | None) -> list[str]:
     return scope_lib.post_handoff_problems(kind, body, _handoff_rules())
 
 
+def ship_contract_card_problems(
+    kind: str | None,
+    body: str | None,
+    *,
+    epic_body: str | None = None,
+    repo_cfg: dict[str, str] | None = None,
+) -> list[str]:
+    """Validate `[SHIP]` card contract against declarative `ship_contract_rules` and repo deploy policy."""
+    return scope_lib.ship_contract_problems(
+        kind,
+        body,
+        epic_body=epic_body,
+        repo_cfg=repo_cfg,
+        ship_rules=policy_lib.ship_contract_rules(POLICY),
+    )
+
+
 def repaired_done(body: str) -> str:
     """`body` with devflow's own `## 本卡完成` right after `## 目標` (else before the first `##` heading,
     else at the end: text after the section would read as part of it), any other version removed."""
@@ -2149,6 +2167,11 @@ def plan_rules(board: str, epic: str, cards: dict[str, dict]) -> list[str]:
             )
             if brk["tripped"]:
                 found.append(f"{tid}: [{kind}] {brk['reason']}")
+        if kind == "SHIP":
+            for why in ship_contract_card_problems(
+                kind, c["body"], epic_body=cards[epic]["body"], repo_cfg=repo_cfg
+            ):
+                found.append(f"{tid}: [{kind}] {why}")
         if (where := outside_project(board, c)):
             found.append(f"{tid}: 工作區 {where} 不在本專案 {entry(board)['path']}：devflow 卡只改目標 repo；"
                          "根因在 Hermes 時照 README「Hermes 原生限制與對應」處理，不建修 Hermes 或共用設施的卡")
@@ -2634,6 +2657,8 @@ def _validate_edit_op(board: str, op: dict) -> list[str]:
     errs: list[str] = []
     if kind == "EPIC":
         errs.extend(_epic_header_problems(eff_body))
+    if new_body is not None and cur_body:
+        errs.extend(scope_lib.immutable_user_decision_problems(cur_body, eff_body))
     if kind in ("DEV", "OPS"):
         if why := done_problem(eff_title, eff_body):
             errs.append(why)
@@ -2646,8 +2671,18 @@ def _validate_edit_op(board: str, op: dict) -> list[str]:
         errs.extend(scope_lib.allowed_scope_problems(contract["allowed_scope"], required=req_scope))
         if req_scope and parent_ids:
             errs.extend(_arch_parent_scope_problems(board, kind, parent_ids, contract["allowed_scope"], repo_cfg))
-    if new_body is not None and (leaks := scope_lib.body_hygiene_leaks(eff_body)):
-        errs.append(f"body 夾帶內部技術資訊（{'、'.join(leaks)}）")
+    elif kind == "SHIP":
+        epic_body_for_ship = _owning_epic_body(board, eff_body)
+        repo_cfg_for_ship = policy_lib.load_repo_config(entry(board).get("path")) if board in load_state() else {}
+        errs.extend(
+            ship_contract_card_problems(
+                kind, eff_body, epic_body=epic_body_for_ship, repo_cfg=repo_cfg_for_ship
+            )
+        )
+    if new_body is not None:
+        leak_text = scope_lib.strip_user_sections(eff_body) if kind == "EPIC" else eff_body
+        if leaks := scope_lib.body_hygiene_leaks(leak_text):
+            errs.append(f"body 夾帶內部技術資訊（{'、'.join(leaks)}）")
     return errs
 
 
@@ -4399,6 +4434,23 @@ def cmd_pending(a) -> None:
     print(json.dumps(pending(a.profile), ensure_ascii=False, indent=1))
 
 
+def _record_verbatim_answer_on_body(board: str, target_id: str, block_ev: int, text: str) -> bool:
+    """Append `- [E#<id> YYYY-MM-DD] <verbatim>` to `target_id`'s `## 使用者決定` via SQLite/Hermes txn."""
+    db = BOARDS / board / "kanban.db"
+    if not db.is_file():
+        return False
+    rows: list[dict] = []
+    with suppress(sqlite3.Error):
+        rows = board_rows(board, "SELECT body FROM tasks WHERE id = ?", (target_id,))
+    if not rows:
+        return False
+    cur_body = rows[0].get("body") or ""
+    new_body = scope_lib.append_verbatim_user_decision(cur_body, block_ev, text)
+    if new_body == cur_body:
+        return False
+    return kanban_adapter.edit_task_body(HERMES_PY, BOARDS, board, target_id, new_body)
+
+
 def answer(
     board: str,
     task_id: str,
@@ -4413,7 +4465,9 @@ def answer(
     longer waiting on exactly that block (answered elsewhere, re-blocked with a new question, closed)
     is refused with what happened since, instead of `resume`, which would re-run a ready card with a
     second, conflicting note. When `add_scope` is supplied, validates and merges the approved globs
-    into `Allowed-Scope:` atomically BEFORE resuming."""
+    into `Allowed-Scope:` atomically BEFORE resuming. Verbatim user text is also appended as an
+    immutable `[E#<id>]` decision entry on the owning `[EPIC]`."""
+    epic_to_record: str | None = None
     with locked(card_lock_name(board, task_id)):
         rows = board_rows(board, "SELECT id, status, block_kind FROM tasks WHERE id = ?", (task_id,))
         now = block_event(board, task_id) if rows and waiting(rows[0]) else None
@@ -4443,7 +4497,21 @@ def answer(
                 if prot_warns else ""
             )
             scope_note = f"；已核准新增 Allowed-Scope：{', '.join(add_scope)}（合併後：{', '.join(merged)}）{prot_note}"
-        return resume(board, task_id, f"使用者回覆（{where}，問題事件 {block_ev}{scope_note}）：{text}")
+        trows: list[dict] = []
+        with suppress(sqlite3.Error):
+            trows = board_rows(board, "SELECT title, body FROM tasks WHERE id = ?", (task_id,))
+        if trows:
+            t_title = trows[0].get("title") or ""
+            t_body = trows[0].get("body") or ""
+            if card_type(t_title) == "EPIC":
+                _record_verbatim_answer_on_body(board, task_id, block_ev, text)
+            elif em := EPIC_REF.search(t_body):
+                epic_to_record = em.group(1)
+        out = resume(board, task_id, f"使用者回覆（{where}，問題事件 {block_ev}{scope_note}）：{text}")
+    if epic_to_record and epic_to_record != task_id:
+        with locked(card_lock_name(board, epic_to_record)):
+            _record_verbatim_answer_on_body(board, epic_to_record, block_ev, text)
+    return out
 
 
 def cmd_answer(a) -> None:
@@ -7431,6 +7499,7 @@ def cmd_check_card(a) -> None:
         findings.extend(_card_executor_problems("", kind, a.assignee, a.workspace, mode_cfg))
         if kind == "EPIC":
             findings.extend(_epic_header_problems(body))
+            findings.extend(scope_lib.immutable_user_decision_problems(None, body))
         elif epic_auth_errors:
             for herr in epic_auth_errors:
                 findings.append(f"參考的 {epic_id} 授權設定無效：{herr}")
@@ -7444,6 +7513,11 @@ def cmd_check_card(a) -> None:
             findings.extend(scope_lib.allowed_scope_problems(contract["allowed_scope"], required=req_scope))
             parent_ids = list(getattr(a, "parent", None) or [])
             findings.extend(_arch_parent_scope_problems(board_arg or "", kind, parent_ids, contract["allowed_scope"], repo_cfg))
+        elif kind == "SHIP":
+            epic_body_for_ship = _owning_epic_body(board_arg, body) if board_arg else None
+            findings.extend(
+                ship_contract_card_problems(kind, body, epic_body=epic_body_for_ship, repo_cfg=repo_cfg)
+            )
         if why := body_problem(kind, a.title, body):
             findings.append(why)
     exempt_paths = {

@@ -68,4 +68,6 @@ worker 內只能用 `kanban_*`。需要 edit／link／unlink／archive／assign�
 - 完成時 `kanban_complete(summary=..., metadata={"root_cause": "<精簡代碼>", "fix": "..."})`。
 
 ## 原則
-不輪詢、不 sleep，一律用 parent + dependency block；可逆的事自己決定；只有產品方向、付費、破壞性資料操作或達熔斷上限才 `needs_input`；同因失敗兩次就換策略。
+- **唯一流程權威**：工作流與出貨授權以版控 `devflow-*` skills、EPIC 邊界及 repo `.devflow/config.env` 為準，不依賴自生私有技能；`## 使用者決定` 中 `[E#<id>]` 原文由 `devflow answer` 寫入鎖定，嚴禁透過 `devflow-ops edit` 改寫、刪除或偽造。
+- **封閉 `needs_input` 邊界**：僅限 (a) 受保護檔案／政策變更的 exact-head 人工核准、(b) 真實外部副作用（真入會、發聲、OAuth、主機操作者人工回執）、(c) 未定義的產品方向或達熔斷上限。在 `Mode: deliver`（且未設 `Stop-After: review`）下，PR 通過全部機器閘門後的標準合併與 repo 已宣告之標準部署（`DEVFLOW_DEPLOY_MANUAL_ONLY=false`）屬既定交付路徑，**嚴禁在 `[SHIP]` 卡禁止合併／觸發部署或重複 `needs_input` 請示放行**。
+- 不輪詢、不 sleep，一律用 parent + dependency block；可逆的事自己決定；同因失敗兩次就換策略。

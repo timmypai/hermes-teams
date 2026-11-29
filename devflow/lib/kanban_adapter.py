@@ -6,8 +6,10 @@ scattered as inline Python strings across `bin/devflow`.
 from __future__ import annotations
 
 import json
+import os
 import re
 import sqlite3
+import subprocess
 import sys
 import time
 from contextlib import closing
@@ -252,6 +254,60 @@ def enable_goal_mode(run_fn: Callable, hermes_py: str, boards_dir: Path, board: 
               file=sys.stderr)
         return False
     return p.stdout.strip() == "1"
+
+
+def edit_task_body(hermes_py: str, boards_dir: Path, board: str, tid: str, body: str) -> bool:
+    """Persist updated `tasks.body` atomically via Hermes `edit_task` when installed, else SQLite txn."""
+    db = boards_dir / board / "kanban.db"
+    if not db.exists():
+        return False
+    if hermes_py and Path(hermes_py).is_file():
+        code = (
+            "import sys\n"
+            "from pathlib import Path\n"
+            "from hermes_cli import kanban_db_connect as k, kanban_db as kb\n"
+            "c = k.connect(Path(sys.argv[1]))\n"
+            "try:\n"
+            "    ok = kb.edit_task(c, sys.argv[2], body=sys.argv[3])\n"
+            "    print(1 if ok else 0)\n"
+            "finally:\n"
+            "    c.close()\n"
+        )
+        env = {k: v for k, v in os.environ.items() if not k.startswith("HERMES_KANBAN")}
+        p = subprocess.run(
+            [hermes_py, "-c", code, str(db), tid, body],
+            env=env,
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        if p.returncode != 0:
+            print(
+                f"devflow: edit_task_body failed for {board}/{tid}: {(p.stderr or p.stdout).strip()[-200:]}",
+                file=sys.stderr,
+            )
+            return False
+        return p.stdout.strip() == "1"
+
+    with closing(sqlite3.connect(db)) as c, c:
+        cur = c.execute("UPDATE tasks SET body = ? WHERE id = ?", (body, tid))
+        if cur.rowcount != 1:
+            return False
+        tables = {r[0] for r in c.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        if "task_events" in tables:
+            cols = {r[1] for r in c.execute("PRAGMA table_info(task_events)")}
+            payload = json.dumps({"fields": ["body"]}, ensure_ascii=False)
+            if {"task_id", "kind", "payload", "created_at"}.issubset(cols):
+                c.execute(
+                    "INSERT INTO task_events (task_id, kind, payload, created_at) VALUES (?,?,?,?)",
+                    (tid, "edited", payload, int(time.time())),
+                )
+            elif {"task_id", "kind", "payload"}.issubset(cols):
+                c.execute(
+                    "INSERT INTO task_events (task_id, kind, payload) VALUES (?,?,?)",
+                    (tid, "edited", payload),
+                )
+        return True
 
 
 def mark_plan_needs_input(

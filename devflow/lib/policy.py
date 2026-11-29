@@ -193,6 +193,35 @@ DEFAULT_CARD_HANDOFF_RULES: dict[str, Any] = {
     ],
 }
 
+DEFAULT_SHIP_CONTRACT_RULES: dict[str, Any] = {
+    "cards": ["SHIP"],
+    "excluded_fields": ["Non-Goals", "Out-of-Scope", "EPIC"],
+    "forbid_merge_clauses": [
+        {
+            "id": "forbid_ship_merge",
+            "label": "禁止或擱置標準合併",
+            "patterns": [
+                r"不把.{0,16}(?:核准|PR|CI).{0,16}當成.{0,12}(?:合併|部署)",
+                r"未另獲(?:使用者|人類|管理者)?(?:放行|授權|核准)[^。\n;；]{0,20}(?:不|不得|禁止)[^。\n;；]{0,16}(?:合併|merge)",
+                r"不合併[、，,\s]+不(?:啟用自動合併|觸發部署|部署)",
+                r"(?:只|僅|先)(?:做|執行)?(?:唯讀|只讀|PR)(?:核對|檢查|驗收)[^。\n;；]{0,24}(?:不|不得|禁止)[^。\n;；]{0,12}(?:合併|merge)",
+                r"(?:禁止|不得|不|勿)(?:自行)?(?:合併\s*PR|merge\s*PR|執行\s*devflow\s+ship\s+merge|啟用自動合併)",
+            ],
+        }
+    ],
+    "forbid_auto_deploy_clauses": [
+        {
+            "id": "forbid_ship_auto_deploy",
+            "label": "禁止 repo 已宣告之標準自動部署",
+            "patterns": [
+                r"(?:不|不得|禁止)(?:因|為)補件(?:觸發|執行)(?:標準)?部署",
+                r"未另獲(?:使用者|人類|管理者)?(?:放行|授權|核准)[^。\n;；]{0,20}(?:不|不得|禁止)[^。\n;；]{0,16}(?:觸發)?部署",
+                r"(?:禁止|不得|不)(?:觸發|執行)(?:標準|自動)?部署",
+            ],
+        }
+    ],
+}
+
 DEFAULT_POLICY: dict[str, Any] = {
     "port_base": 18100,
     "card_chars": 600,
@@ -224,6 +253,7 @@ DEFAULT_POLICY: dict[str, Any] = {
     "pipelines": {k: dict(v) for k, v in DEFAULT_PIPELINES.items()},
     "handoff_schemas": {k: dict(v) for k, v in DEFAULT_HANDOFF_SCHEMAS.items()},
     "card_handoff_rules": dict(DEFAULT_CARD_HANDOFF_RULES),
+    "ship_contract_rules": dict(DEFAULT_SHIP_CONTRACT_RULES),
 }
 
 
@@ -728,34 +758,42 @@ def handoff_schemas(policy: dict[str, Any] | None = None) -> dict[str, dict[str,
     return out
 
 
+def _str_list(val: Any, fallback: list[str]) -> list[str]:
+    if isinstance(val, list):
+        return [str(x).strip() for x in val if str(x).strip()]
+    return list(fallback)
+
+
+def _clause_list(
+    val: Any,
+    fallback: list[dict[str, Any]],
+    *,
+    include_stage: bool = True,
+) -> list[dict[str, Any]]:
+    if not isinstance(val, list):
+        return [dict(item) for item in fallback]
+    out: list[dict[str, Any]] = []
+    for item in val:
+        if not isinstance(item, dict):
+            continue
+        pats = [str(p) for p in (item.get("patterns") or []) if isinstance(p, str) and p.strip()]
+        if not pats:
+            continue
+        entry: dict[str, Any] = {
+            "id": str(item.get("id") or "").strip() or f"rule_{len(out) + 1}",
+            "label": str(item.get("label") or item.get("id") or "條件").strip(),
+            "patterns": pats,
+        }
+        if include_stage:
+            entry["stage"] = str(item.get("stage") or "downstream").strip()
+        out.append(entry)
+    return out
+
+
 def card_handoff_rules(policy: dict[str, Any] | None = None) -> dict[str, Any]:
     """Return normalized declarative author-handoff rules and post-handoff lint clauses."""
     raw = (policy or {}).get("card_handoff_rules")
     src = raw if isinstance(raw, dict) else {}
-
-    def _str_list(val: Any, fallback: list[str]) -> list[str]:
-        if isinstance(val, list):
-            return [str(x).strip() for x in val if str(x).strip()]
-        return list(fallback)
-
-    def _clause_list(val: Any, fallback: list[dict[str, Any]]) -> list[dict[str, Any]]:
-        if not isinstance(val, list):
-            return [dict(item) for item in fallback]
-        out: list[dict[str, Any]] = []
-        for item in val:
-            if not isinstance(item, dict):
-                continue
-            pats = [str(p) for p in (item.get("patterns") or []) if isinstance(p, str) and p.strip()]
-            if not pats:
-                continue
-            out.append({
-                "id": str(item.get("id") or "").strip() or f"rule_{len(out) + 1}",
-                "stage": str(item.get("stage") or "downstream").strip(),
-                "label": str(item.get("label") or item.get("id") or "下游階段條件").strip(),
-                "patterns": pats,
-            })
-        return out
-
     done_heading = str(src.get("done_heading") or DEFAULT_CARD_HANDOFF_RULES["done_heading"]).strip()
     done_text = str(src.get("done_text") or DEFAULT_CARD_HANDOFF_RULES["done_text"]).strip()
     return {
@@ -766,6 +804,24 @@ def card_handoff_rules(policy: dict[str, Any] | None = None) -> dict[str, Any]:
         "excluded_fields": _str_list(src.get("excluded_fields"), DEFAULT_CARD_HANDOFF_RULES["excluded_fields"]),
         "negation_prefixes": _str_list(src.get("negation_prefixes"), DEFAULT_CARD_HANDOFF_RULES["negation_prefixes"]),
         "post_handoff_clauses": _clause_list(
-            src.get("post_handoff_clauses"), DEFAULT_CARD_HANDOFF_RULES["post_handoff_clauses"]
+            src.get("post_handoff_clauses"), DEFAULT_CARD_HANDOFF_RULES["post_handoff_clauses"], include_stage=True
+        ),
+    }
+
+
+def ship_contract_rules(policy: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Return normalized declarative `[SHIP]` contract rules."""
+    raw = (policy or {}).get("ship_contract_rules")
+    src = raw if isinstance(raw, dict) else {}
+    return {
+        "cards": [c.upper() for c in _str_list(src.get("cards"), DEFAULT_SHIP_CONTRACT_RULES["cards"])],
+        "excluded_fields": _str_list(src.get("excluded_fields"), DEFAULT_SHIP_CONTRACT_RULES["excluded_fields"]),
+        "forbid_merge_clauses": _clause_list(
+            src.get("forbid_merge_clauses"), DEFAULT_SHIP_CONTRACT_RULES["forbid_merge_clauses"], include_stage=False
+        ),
+        "forbid_auto_deploy_clauses": _clause_list(
+            src.get("forbid_auto_deploy_clauses"),
+            DEFAULT_SHIP_CONTRACT_RULES["forbid_auto_deploy_clauses"],
+            include_stage=False,
         ),
     }
