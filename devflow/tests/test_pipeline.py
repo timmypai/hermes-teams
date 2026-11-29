@@ -74,6 +74,15 @@ class DeclarativePipelineSpec(unittest.TestCase):
             self.assertFalse(pipe_lib.requires_ship_for_epic(spec, mode_cfg))
             self.assertFalse(pipe_lib.requires_scenarios_for_epic(spec, mode_cfg))
 
+    def test_empty_stop_after_never_selects_a_stage(self) -> None:
+        for body in ("Stop-After:", "Stop-After： \t\r\naccept\n", "Stop-After: ci\nStop-After:\n"):
+            with self.subTest(body=body):
+                spec = pipe_lib.parse_epic_pipeline(body, self.policy)
+                self.assertTrue(spec["has_explicit_stop"])
+                self.assertFalse(spec["valid"])
+                self.assertEqual(spec["active_steps"], [])
+                self.assertTrue(any("Stop-After" in p for p in spec["problems"]))
+
     def test_invalid_pipeline_step_or_reversed_bounds_fail_closed(self) -> None:
         mode_cfg = policy_lib.mode_config(self.policy, "deliver")
         bad_cases = [
@@ -289,6 +298,21 @@ class BinDevflowPipelineIntegration(unittest.TestCase):
         self.assertEqual([f for f in self.df.plan_rules("b", "t_ep1", paused_sched) if f.startswith("t_dev1:")], [])
         paused_wait = self._base_cards("Mode: deliver\n", dev_status="blocked", dev_block="needs_input", dev_goal=False)
         self.assertEqual([f for f in self.df.plan_rules("b", "t_ep1", paused_wait) if f.startswith("t_dev1:")], [])
+
+    def test_empty_stop_after_blocks_manual_and_automatic_pr_review(self) -> None:
+        from unittest import mock
+
+        cards = self._base_cards("Stop-After:\n")
+        cards["t_dev1"].update(assignee="reviewer", status="review")
+        df = self.df
+        df.kanban = lambda board, cmd, tid, *args: json.dumps({"task": cards[tid]})
+        with mock.patch.dict("os.environ", HERMES_KANBAN_TASK="t_dev1"), mock.patch.object(df, "gate") as gate:
+            with contextlib.redirect_stderr(io.StringIO()) as err, self.assertRaises(SystemExit):
+                df.cmd_check_pr(types.SimpleNamespace(board="b", pr=7))
+            self.assertIn("Stop-After", err.getvalue())
+            with mock.patch.object(df, "card_pr", return_value=7):
+                self.assertFalse(df.tick_prs("b", REPO, list(cards.values())))
+            gate.assert_not_called()
 
     def test_plan_rules_rejects_invalid_stop_after(self) -> None:
         cards = self._base_cards("Mode: deliver\nStop-After: made_up\n")

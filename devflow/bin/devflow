@@ -1677,6 +1677,8 @@ def _task_epic_pipe(board: str, task_id: str | None, *, card_body: str | None = 
     if epic_body is None:
         return epic_id, None, None
     bad_mode, ep_pipe = _epic_pipe_from_body(epic_body)
+    if not ep_pipe["valid"]:
+        die(f"{epic_id} 流程設定無效：{'；'.join(ep_pipe['problems'])}")
     if bad_mode:
         return epic_id, epic_body, None
     return epic_id, epic_body, ep_pipe
@@ -6295,7 +6297,7 @@ def tick_prs(board: str, repo: str, tasks: list[dict]) -> bool:
                     ep_body = _owning_epic_body(board, (d.get("task") or {}).get("body"))
                 if ep_body is not None:
                     ep_bad, ep_pipe = _epic_pipe_from_body(ep_body)
-                    if not ep_bad and ep_pipe.get("valid") and not pipeline_lib.is_step_active("review", ep_pipe):
+                    if not ep_pipe["valid"] or (not ep_bad and not pipeline_lib.is_step_active("review", ep_pipe)):
                         continue
             n = card_pr(repo, t, d)
             if n is None:

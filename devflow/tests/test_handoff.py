@@ -229,11 +229,21 @@ class AtomicScopeMerge(unittest.TestCase):
         _, ok5 = handoff_lib.merge_allowed_scope_into_body(base, ["config", "config.v1"], epic_body=None)
         self.assertIn("config.v1", ok5)
 
+    def test_literal_roots_keep_git_identity(self) -> None:
+        for actual in ("config", ".config", "..config"):
+            for allowed in ("config", ".config", "..config"):
+                for prefix in ("", "./", "././"):
+                    path = actual + "/file"
+                    result = scope_lib.classify_paths_against_scope([path], allowed_scope=[prefix + allowed + "/**"])
+                    self.assertEqual(result["allowed"], [path] if actual == allowed else [], (path, allowed))
+
     def test_globs_overlap_precision_and_zero_false_negatives_property(self) -> None:
         # Conservative bounds preserve genuinely disjoint shapes without violating scope.match_glob soundness
         for a, b in (
             ("src/foo.py", "src/foobar.py"),
             ("src/*_test.py", "src/*.ts"),
+            (".env", "env"),
+            (".devflow/**", "devflow/a.py"),
         ):
             self.assertFalse(handoff_lib._globs_overlap(a, b), (a, b))
             self.assertFalse(handoff_lib._globs_overlap(b, a), (b, a))
@@ -244,8 +254,6 @@ class AtomicScopeMerge(unittest.TestCase):
             ("src/a*", "src*/private.py"),
             ("src/**src/a?.py", "src/?x.py"),
             ("src/**src", "src"),
-            (".env", "env"),
-            (".devflow/**", "devflow/a.py"),
             ("app/[!z-a].py", "app/[z].py"),
             ("app/[! -~].py", "app/[! -~]*.py"),
             ("app/[id]", "app/**/page.tsx"),

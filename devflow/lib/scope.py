@@ -133,8 +133,11 @@ def parse_epic_sections(body: str | None) -> dict[str, str]:
 
 def match_glob(path: str, pattern: str) -> bool:
     """Match a POSIX repo-relative file path against a glob or directory prefix."""
-    p = path.lstrip("./")
-    pat = pattern.lstrip("./")
+    p, pat = path, pattern
+    while p.startswith("./"):
+        p = p[2:]
+    while pat.startswith("./"):
+        pat = pat[2:]
     if not pat:
         return False
     if pat.endswith("/"):

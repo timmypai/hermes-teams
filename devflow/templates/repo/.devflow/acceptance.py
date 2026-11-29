@@ -149,13 +149,15 @@ def read_events(path: Path, problems: list[str]) -> dict[str, list[dict]]:
 
 
 def run_outcome(test: dict) -> tuple[str, str]:
-    """(passed|failed|skipped, error) of one Playwright test (retries are 0: the last result counts)."""
+    """(passed|failed|skipped|structure, error) of one Playwright test; the last result counts."""
     results = test.get("results") or []
     last = results[-1] if results else {}
     if test.get("status") == "skipped" or last.get("status") == "skipped":
         return "skipped", ""
     if test.get("status") == "expected" and last.get("status") == "passed":
         return "passed", ""
+    if test.get("status") != "unexpected" or last.get("status") not in ("failed", "timedOut"):
+        return "structure", f"inconclusive Playwright result: {test.get('status')} / {last.get('status')}"
     errors = [last.get("error"), *(last.get("errors") or [])]
     msg = next((str(e["message"]) for e in errors if isinstance(e, dict) and e.get("message")), "")
     return "failed", clean(msg or f"playwright status {last.get('status') or test.get('status')}", MAX_ERROR)
@@ -201,6 +203,8 @@ def assemble(sid: str, evs: list[dict], runs: list[dict], ev_dir: Path) -> dict:
         why.append("defined by more than one runner")
     if len(runs) > 1:
         why.append(f"ran {len(runs)} times (one test per scenario id; duplicate id or several Playwright projects?)")
+    if runners == {"playwright"} and not runs:
+        why.append("phase events without a matching Playwright result")
     seq = [e.get("phase") for e in evs]
     if seq != list(PHASES[: len(seq)]):
         why.append(f"phases recorded as {seq}; want given, when, then, once each and in that order")
@@ -217,6 +221,10 @@ def assemble(sid: str, evs: list[dict], runs: list[dict], ev_dir: Path) -> dict:
         why.append(f"step results {[s['status'] for s in steps]} are inconsistent (a phase ran after a failure)")
     outcome = runs[0]["outcome"] if len(runs) == 1 else None
     run_error = runs[0]["error"] if len(runs) == 1 else ""
+    if outcome == "structure":
+        why.append(run_error)
+    elif outcome == "passed" and "f" in pattern:
+        why.append("Playwright passed but a phase failed")
 
     failed_phase = None
     if outcome == "skipped":
@@ -303,11 +311,13 @@ def cmd_build(a: argparse.Namespace) -> int:
         problems.append(f"playwright exited {a.playwright_exit} without writing playwright-report.json")
     ids = sorted(set(events) | set(runs or {}), key=sort_key)
     scenarios = [assemble(sid, events.get(sid, []), (runs or {}).get(sid, []), ev_dir) for sid in ids]
-    if a.playwright_exit not in (None, 0) and runs is not None:
-        if not any(s["runner"] == "playwright" and s["status"] != "passed" for s in scenarios) \
-                and not any(p.startswith("playwright") for p in problems):
+    if a.playwright_exit is not None and runs is not None and not any(p.startswith("playwright") for p in problems):
+        failed = any(r["outcome"] == "failed" for tests in runs.values() for r in tests)
+        if a.playwright_exit and not failed:
             problems.append(f"playwright exited {a.playwright_exit} but reported no failing scenario "
                             f"(see the Playwright log)")
+        elif not a.playwright_exit and failed:
+            problems.append("playwright exited 0 but reported a failing scenario")
     report = {"version": 1, "kind": a.kind, "identity": identity(), "health": a.health,
               "scenarios": scenarios, "problems": problems}
     (ev_dir / "acceptance.json").write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
@@ -391,13 +401,14 @@ def cmd_classify_base(a: argparse.Namespace) -> int:
     exempt, exempt_errs = parse_exemptions(body)
     fails = [f"PR body: {e}" for e in errs + exempt_errs]
     by_id = {s.get("id"): s for s in report.get("scenarios") or []}
-    health_failed = report.get("health") == "failed"
+    run_error = ("health check failed on base (service did not come up)" if report.get("health") == "failed"
+                 else "; ".join(f"problem: {p}" for p in report.get("problems") or []))
     results = []
     for sid in covered:
         s = by_id.get(sid)
         failed_phase = s.get("failed_phase") if s else None
-        if health_failed:
-            verdict, error = "INVALID", "health check failed on base (service did not come up)"
+        if run_error:
+            verdict, error = "INVALID", run_error
         elif s is None:
             verdict, error = "INVALID", "absent from the base report (scenario not defined or not run on base)"
         elif s.get("status") == "passed":

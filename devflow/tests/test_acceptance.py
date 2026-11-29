@@ -247,6 +247,23 @@ class ClassifyBase(AcceptanceCase):
         code, out = self.run_acc("classify-base", "--base-sha", self.BASE, PR_BODY=body)
         return code, out, json.loads((self.ev / "acceptance-base.json").read_text())
 
+    def test_playwright_red_requires_agreeing_phase_result_and_exit(self) -> None:
+        sid = "t_ab12/AC-1.S1"
+        self.events(sid, ("passed", "failed"), runner="playwright")
+        for tests, exit_code, verdict in (
+                ([], 0, "INVALID"),
+                ([(sid, "expected", "passed")], 0, "INVALID"),
+                ([(sid, "expected", "failed")], 1, "INVALID"),
+                ([(sid, "unexpected", "interrupted")], 1, "INVALID"),
+                ([(sid, "unexpected", "failed")], 0, "INVALID"),
+                ([(sid, "unexpected", "failed")], 1, "RED")):
+            with self.subTest(tests=tests, exit_code=exit_code):
+                self.playwright(*tests)
+                self.build("--playwright-exit", str(exit_code))
+                code, out, report = self.classify(f"Covers: {sid}")
+                self.assertEqual(report["results"][0]["verdict"], verdict, out)
+                self.assertEqual(code, 0 if verdict == "RED" else 1, out)
+
     def test_verdicts_without_exemptions_fail(self) -> None:
         self.base_report()
         code, out, res = self.classify(self.COVERS)
