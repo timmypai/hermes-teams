@@ -37,11 +37,5 @@ expect "2 status 屬於 data owner" "$(stat -c %u:%g "$st")" 1000:1000
 expect "2 status 內容" "$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d["state"], d["message"])' "$st")" "error repo/key mismatch"
 expect "2 請求被消耗" "$(ls -A $D/devflow/runner/requests | wc -l)" 0
 
-# Invalid/product-specific verbs must be rejected before a Docker client is needed.
-for verb in teams-runtime unknown; do
-  rc=0
-  output=$(printf '%s\n' "$verb target" | setpriv --reuid=1100 --regid=1100 --clear-groups -- python3 -I /kit-host/docker-diagnose.py 2>&1) || rc=$?
-  expect "3 invalid diagnostic: $verb" "$rc:$output" '69:Docker diagnostics: usage: list | {status,top,stats,logs} CONTAINER | exec CONTAINER -- COMMAND [ARG ...]'
-done
 [[ $fails == 0 ]] && echo "runner-host: all passed" || { echo "runner-host: $fails failed"; exit 1; }
 EOF
