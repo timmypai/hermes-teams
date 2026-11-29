@@ -5,6 +5,7 @@ under test is bin/devflow with DEVFLOW_ROOT pointing at a temporary state direct
 """
 from __future__ import annotations
 
+import base64
 import hashlib
 import io
 import json
@@ -30,7 +31,7 @@ BODY = """\
     - Given 已登入、清單為空
     - When 輸入「買牛奶」並按「新增」
     - Then 清單只有「買牛奶」
-  - S2 [smoke] 首頁顯示清單
+  - S2 首頁顯示清單
     - Given 已登入
     - When 開啟首頁
     - Then 看到標題「待辦」與「新增」按鈕
@@ -59,12 +60,12 @@ class Case(unittest.TestCase):
 
 
 class Spec(Case):
-    def test_types_scenarios_smoke_and_ids(self) -> None:
+    def test_types_scenarios_and_ids(self) -> None:
         spec = self.df.acceptance_spec(EPIC, BODY)
         self.assertEqual([(a["ac"], a["type"], a["text"]) for a in spec],
                          [("AC-1", "ui", "使用者可新增待辦"), ("AC-2", "cli", "匯出 CSV"), ("AC-3", "manual", "README 說明安裝步驟")])
-        self.assertEqual([[(s["id"], s["smoke"], s["description"]) for s in a["scenarios"]] for a in spec],
-                         [[(A1S1, False, "新增後重新整理仍存在"), (A1S2, True, "首頁顯示清單")], [(A2S1, False, "匯出")], []])
+        self.assertEqual([[(s["id"], s["description"]) for s in a["scenarios"]] for a in spec],
+                         [[(A1S1, "新增後重新整理仍存在"), (A1S2, "首頁顯示清單")], [(A2S1, "匯出")], []])
         s = spec[0]["scenarios"][0]
         self.assertEqual((s["given"], s["when"], s["then"]), ("已登入、清單為空", "輸入「買牛奶」並按「新增」", "清單只有「買牛奶」"))
         self.assertTrue(all(self.df.SCENARIO_ID.match(x["id"]) for a in spec for x in a["scenarios"]))
@@ -72,12 +73,11 @@ class Spec(Case):
         self.assertEqual(self.df.criteria(BODY), [(a["ac"], a["text"]) for a in spec])
 
     def test_texts_are_normalised_and_hashed(self) -> None:
-        spec = self.df.acceptance_spec(EPIC, "- AC-1 [api]   GET  /api/todos\n  - S1   [smoke]  讀取\n"
+        spec = self.df.acceptance_spec(EPIC, "- AC-1 [api]   GET  /api/todos\n  - S1   讀取\n"
                                              "    - Given   有 2 筆 \n    -  When GET   /api/todos\n    - Then 回 2 筆\t陣列\n")
         s = spec[0]["scenarios"][0]
         self.assertEqual((spec[0]["text"], s["description"], s["given"], s["when"], s["then"]),
                          ("GET /api/todos", "讀取", "有 2 筆", "GET /api/todos", "回 2 筆 陣列"))
-        self.assertTrue(s["smoke"])
         self.assertEqual(s["spec_hash"], hashlib.sha256("有 2 筆\nGET /api/todos\n回 2 筆 陣列".encode()).hexdigest()[:12])
 
     def test_shape_problems(self) -> None:
@@ -122,9 +122,10 @@ class FakeGitHub:
         self.runs: dict[str, list[dict]] = {}
         self.artifacts: dict[int, dict[str, dict]] = {}
         self.compare: dict[tuple[str, str], str] = {}
-        self.contents: dict[tuple[str, str], dict] = {}
+        self.contents: dict[tuple[str, str], dict | str] = {}
         self.calls: list[list[str]] = []
         self.tip = D  # newest commit of the default branch
+        self.config = "DEVFLOW_DEPLOY=true\nDEVFLOW_SERVICE=web\nDEVFLOW_PORT=8989\nDEVFLOW_HEALTH_PATH=/status\n"
 
     def run(self, cmd, gh=None, check=True, cwd=None, input=None):
         self.calls.append(cmd)
@@ -137,13 +138,26 @@ class FakeGitHub:
                 out = {"sha": self.tip}
             elif m := re.fullmatch(rf"repos/{REPO}/actions/workflows/(.+)/runs", path):
                 out = {"workflow_runs": self.runs.get(m[1], [])}
+            elif m := re.fullmatch(rf"repos/{REPO}/actions/runs/(\d+)/attempts/\d+/jobs", path):
+                pr = any(r["id"] == int(m[1]) and r["event"] == "pull_request" for r in self.runs["ci.yml"])
+                out = {"jobs": [{"name": name, "status": "completed",
+                                 "conclusion": "skipped" if name == "verify-base" and not pr else "success"}
+                                for name in ("quality", "test", "check", "verify", "verify-base", "devflow-ci")]}
             elif m := re.fullmatch(rf"repos/{REPO}/actions/runs/(\d+)/artifacts", path):
                 out = {"artifacts": [{"name": n, "expired": False} for n in self.artifacts.get(int(m[1]), {})]}
             elif m := re.fullmatch(rf"repos/{REPO}/compare/(\w+)\.\.\.(\w+)", path):
                 out = {"status": self.compare.get((m[1], m[2]), "diverged")}
             elif m := re.fullmatch(rf"repos/{REPO}/contents/(.+)", path):
                 ref = cmd[2].split("ref=")[1].split("&")[0] if "ref=" in cmd[2] else ""
-                out = self.contents.get((m[1], ref))
+                if m[1] == ".devflow/config.env" and ref == self.tip:
+                    out = self.contents.get((m[1], ref), self.config)
+                else:
+                    out = self.contents.get((m[1], ref))
+                if isinstance(out, str):
+                    encoded = base64.b64encode(out.encode()).decode()
+                    if "--jq" in cmd:
+                        return SimpleNamespace(returncode=0, stdout=encoded, stderr="")
+                    out = {"content": encoded, "encoding": "base64"}
                 if out is None:
                     return SimpleNamespace(returncode=1, stdout="", stderr="404")
         elif cmd[:3] == ["gh", "run", "download"]:
@@ -161,9 +175,10 @@ class FakeGitHub:
         return SimpleNamespace(returncode=0, stdout=json.dumps(out), stderr="")
 
 
-def wf_run(rid: int, workflow: str, event: str, sha: str, branch: str, attempt: int = 1) -> dict:
+def wf_run(rid: int, workflow: str, event: str, sha: str, branch: str, attempt: int = 1, pr: int = 5) -> dict:
     return {"id": rid, "run_number": rid, "run_attempt": attempt, "path": f".github/workflows/{workflow}",
-            "event": event, "head_sha": sha, "head_branch": branch, "status": "completed", "conclusion": "success"}
+            "event": event, "head_sha": sha, "head_branch": branch, "status": "completed", "conclusion": "success",
+            "pull_requests": [{"number": pr}] if event == "pull_request" else []}
 
 
 class CheckAcceptance(Case):
@@ -190,11 +205,13 @@ class CheckAcceptance(Case):
         self.df.decide = decide
         self.spec = {s["id"]: s for a in self.df.acceptance_spec(EPIC, BODY) for s in a["scenarios"]}
         self.pr_run = wf_run(100, "ci.yml", "pull_request", H, "feat")
-        self.deploy_run = wf_run(200, "deploy.yml", "push", D, "main")
+        self.deploy_run = wf_run(200, "deploy.yml", "workflow_dispatch", D, "main")
         self.integ_run = wf_run(300, "ci.yml", "workflow_dispatch", D, "main")
         self.base = {A1S1: "red", A1S2: "green", A2S1: "red"}  # how each scenario ran on the base
-        self.ids = {"pr": list(ALL), "deploy": [A1S2], "integration": list(ALL)}
+        self.ids = {"pr": list(ALL), "integration": list(ALL)}
         self.deploy_artifact: dict[str, dict] | None = None
+        self.manual_observation = self.root / "manual-observation.txt"
+        self.manual_observation.write_text("Fixture: the test operator observed the installation instructions.\n")
         self.identity: dict[str, dict] = {}  # kind -> identity overrides
         self.gh.compare[(M, D)] = "ahead"
 
@@ -203,10 +220,10 @@ class CheckAcceptance(Case):
         steps = [{"phase": ph, "title": f"{ph.capitalize()} {s[ph]}", "status": "passed", "error": ""} for ph in self.df.PHASES]
         if how == "red":
             steps[2].update(status="failed", error="expected 1 item, got 0")
-            return {"id": sid, "runner": "playwright", "smoke": s["smoke"], "status": "failed", "steps": steps,
+            return {"id": sid, "runner": "playwright", "status": "failed", "steps": steps,
                     "failed_phase": "then", "evidence": []}
         safe = sid.replace("/", "__")
-        return {"id": sid, "runner": "playwright", "smoke": s["smoke"], "status": "passed", "steps": steps,
+        return {"id": sid, "runner": "playwright", "status": "passed", "steps": steps,
                 "failed_phase": None, "evidence": [f"shots/{safe}.png"]}
 
     def report(self, kind: str, sha: str, r: dict, scenarios: list[dict]) -> dict:
@@ -216,6 +233,13 @@ class CheckAcceptance(Case):
                 "scenarios": scenarios, "problems": []}
 
     def evidence(self, kind: str, sha: str, r: dict, scenarios: list[dict]) -> dict:
+        if kind == "deploy":
+            ident = self.report(kind, sha, r, [])["identity"]
+            ident["workflow_ref"] = f"{REPO}/.github/workflows/deploy.yml@refs/heads/main"
+            return {"deployment.json": {"identity": ident, "version": 1, "kind": kind, "service": "web",
+                                        "container_id": "a" * 64, "image_id": "sha256:" + "d" * 64,
+                                        "source_sha": sha, "health": "passed", "health_status": 200,
+                                        "health_url": "http://127.0.0.1:8989/status"}}
         files = {"acceptance.json": self.report(kind, sha, r, scenarios),
                  "sources/ui/ac.ts": "\n".join(f"scenario('{x}', 'x', {{...}});" for x in (A1S1, A1S2)),
                  "sources/verify.sh": f"ac2_s1_given() {{ seed 2; }}\nscenario {A2S1} \"匯出\" ac2_s1\n"}
@@ -239,13 +263,14 @@ class CheckAcceptance(Case):
                                {"id": x, "verdict": verdicts[how], "failed_phase": None, "error": "", "exempt": None}
                                for x, how in self.base.items()]}}},
             dep["id"]: (self.deploy_artifact if self.deploy_artifact is not None else {
-                f"devflow-evidence-deploy-{dep['head_sha']}-1": self.evidence(
-                    "deploy", dep["head_sha"], dep, [self.scenario(x) for x in self.ids["deploy"]])}),
+                f"devflow-evidence-deploy-{dep['head_sha']}-1": self.evidence("deploy", dep["head_sha"], dep, [])}),
             integ["id"]: {f"devflow-evidence-integration-{integ['head_sha']}-1": self.evidence(
                 "integration", integ["head_sha"], integ, [self.scenario(x) for x in self.ids["integration"]])},
         }
 
     def check(self, review: bool = False, evidence: list[str] | None = None) -> tuple[int, dict]:
+        if evidence is None:
+            evidence = [str(self.manual_observation)]
         self.materialize()
         buf = io.StringIO()
         code = 0
@@ -281,8 +306,8 @@ class CheckAcceptance(Case):
         rows = self.rows(rep)
         self.assertEqual({ac: r["verdict"] for ac, r in rows.items()}, {"AC-1": "PASS", "AC-2": "PASS", "AC-3": "PASS"})
         self.assertEqual(rows["AC-1"]["scenarios"], [
-            {"id": A1S1, "head": "passed", "base": "RED", "deploy": None, "integration": "passed"},
-            {"id": A1S2, "head": "passed", "base": "GREEN (Already-met)", "deploy": "passed", "integration": "passed"}])
+            {"id": A1S1, "head": "passed", "base": "RED", "integration": "passed"},
+            {"id": A1S2, "head": "passed", "base": "GREEN (Already-met)", "integration": "passed"}])
         self.assertEqual(rows["AC-1"]["probabilities"], {"met": 0.95, "assertions_sufficient": 0.95})
         self.assertEqual([(ac, qs) for ac, qs, _ in self.decided],
                          [("AC-1", ["met", "assertions_sufficient"]), ("AC-2", ["met", "assertions_sufficient"]),
@@ -332,13 +357,13 @@ class CheckAcceptance(Case):
         self.pr.update(state="OPEN", mergeCommit=None)
         self.assert_fails(["AC-1", "AC-2"], "最終驗收需要 MERGED")
 
-    def test_repo_without_deploy_uses_the_latest_successful_integration_run(self) -> None:
-        (self.root / "repo" / ".devflow").mkdir(parents=True)
-        (self.root / "repo" / ".devflow" / "config.env").write_text("DEVFLOW_DEPLOY=false\n")
-        self.deploy_run = wf_run(200, "deploy.yml", "push", "f" * 40, "main")  # ignored
+    def test_repo_without_deploy_only_accepts_current_tip_and_reports_no_deploy(self) -> None:
+        self.gh.config = "DEVFLOW_DEPLOY=false\n"
         code, rep = self.check()
-        self.assertEqual((code, rep["deploy_sha"]), (0, D), rep)
-        self.assertEqual(self.rows(rep)["AC-1"]["scenarios"][1]["deploy"], None)
+        self.assertEqual((code, rep["deploy_sha"], rep["integration_sha"]), (0, None, D), rep)
+        self.decided.clear()
+        self.gh.tip = "e" * 40
+        self.assert_fails(["AC-1", "AC-2"], "整合 run")
 
     # --- the deploy that counts is the one of the default branch tip --------------------------
 
@@ -349,7 +374,7 @@ class CheckAcceptance(Case):
 
     def test_failed_deploy_of_the_tip_hides_an_older_success(self) -> None:
         self.gh.tip = "e" * 40
-        self.gh.runs["deploy.yml"] = [self.deploy_run, {**wf_run(201, "deploy.yml", "push", "e" * 40, "main"),
+        self.gh.runs["deploy.yml"] = [self.deploy_run, {**wf_run(201, "deploy.yml", "workflow_dispatch", "e" * 40, "main"),
                                                         "conclusion": "failure"}]
         self.assert_fails(["AC-1", "AC-2"], "部署 run 201 是 failure")
 
@@ -410,10 +435,9 @@ class CheckAcceptance(Case):
         self.gh.runs["ci.yml"] = [self.pr_run]
         self.assert_fails(["AC-1", "AC-2"], "workflow_dispatch 整合 run")
 
-    def test_smoke_scenario_missing_in_deploy_report(self) -> None:
-        self.ids["deploy"] = []
-        rep = self.assert_fails(["AC-1"], "deploy 報告沒有這個情境")
-        self.assertEqual(self.rows(rep)["AC-2"]["verdict"], "PASS")
+    def test_deployment_for_another_service_is_not_delivery_evidence(self) -> None:
+        self.gh.config = self.gh.config.replace("SERVICE=web", "SERVICE=worker")
+        self.assert_fails(["AC-1", "AC-2"], "不是設定的目標服務")
 
     def test_scenario_failed_on_the_integrated_sha(self) -> None:
         self.ids["integration"] = [A1S1, A1S2]
@@ -432,6 +456,10 @@ class CheckAcceptance(Case):
         data = next(p["data"] for p in content if p["type"] == "input_json")
         self.assertEqual(data["handoffs"][0]["result"], "README 已寫安裝步驟")
         self.assertEqual(sum(p["type"] == "input_image" for p in content), 1)
+
+    def test_manual_claim_without_observation_fails(self) -> None:
+        code, rep = self.check(evidence=[])
+        self.assertEqual((code, self.rows(rep)["AC-3"]["verdict"]), (1, "FAIL"))
 
     def test_manual_ac_fails_when_decisions_says_not_met(self) -> None:
         self.answers = {"met": 0.2}
@@ -477,7 +505,6 @@ class CheckAcceptance(Case):
         scenarios_payload = {
             sid: {
                 "description": s["description"],
-                "smoke": s["smoke"],
                 "given": s["given"],
                 "when": s["when"],
                 "then": s["then"],
@@ -527,7 +554,7 @@ class CheckAcceptance(Case):
         self.pr["state"] = "MERGED"
         self.pr["mergeCommit"] = {"oid": feat_sha}
         self.gh.tip = main_sha
-        self.deploy_run = wf_run(200, "deploy.yml", "push", main_sha, "main")
+        self.deploy_run = wf_run(200, "deploy.yml", "workflow_dispatch", main_sha, "main")
         self.integ_run = wf_run(300, "ci.yml", "workflow_dispatch", main_sha, "main")
         self.gh.compare[(feat_sha, main_sha)] = "ahead"
         self.gh.runs["ci.yml"] = [self.pr_run, self.integ_run]
@@ -539,12 +566,12 @@ class CheckAcceptance(Case):
         # 3) Once `feat` is merged into `main` at `feat_sha` and deployed, final acceptance reads `feat_sha` and PASSES.
         (repo_dir / ".devflow" / "scenarios.json").unlink()
         self.gh.tip = feat_sha
-        self.deploy_run = wf_run(200, "deploy.yml", "push", feat_sha, "main")
+        self.deploy_run = wf_run(200, "deploy.yml", "workflow_dispatch", feat_sha, "main")
         self.integ_run = wf_run(300, "ci.yml", "workflow_dispatch", feat_sha, "main")
         self.gh.compare[(feat_sha, feat_sha)] = "identical"
         self.gh.runs["ci.yml"] = [self.pr_run, self.integ_run]
         self.gh.runs["deploy.yml"] = [self.deploy_run]
-        self.gh.artifacts[200] = {f"devflow-evidence-deploy-{feat_sha}-1": self.evidence("deploy", feat_sha, self.deploy_run, [self.scenario(x) for x in self.ids["deploy"]])}
+        self.gh.artifacts[200] = {f"devflow-evidence-deploy-{feat_sha}-1": self.evidence("deploy", feat_sha, self.deploy_run, [])}
         self.gh.artifacts[300] = {f"devflow-evidence-integration-{feat_sha}-1": self.evidence("integration", feat_sha, self.integ_run, [self.scenario(x) for x in self.ids["integration"]])}
         ev_file = self.root / "manual.txt"
         ev_file.write_text("installed")
@@ -564,7 +591,7 @@ class CheckAcceptance(Case):
         }
         self.df.pr_meta = lambda repo, n: dict(prs[n])
         base_map = {
-            sid: {"description": s["description"], "smoke": s["smoke"], "given": s["given"], "when": s["when"], "then": s["then"]}
+            sid: {"description": s["description"], "given": s["given"], "when": s["when"], "then": s["then"]}
             for sid, s in self.spec.items()
         }
         conflicting_map = {**base_map, A1S1: {**base_map[A1S1], "then": "不一樣的結果"}}
@@ -580,7 +607,7 @@ class CheckAcceptance(Case):
         even when an uncommitted `.devflow/scenarios.json` sits in a feature worktree or a non-git directory."""
         import subprocess
         uncommitted = {
-            A1S1: {"description": "d", "smoke": False, "given": "g", "when": "w", "then": "uncommitted then"},
+            A1S1: {"description": "d", "given": "g", "when": "w", "then": "uncommitted then"},
         }
         # Case 1: real git repo on main + modified uncommitted feature worktree + unresolved 40-char SHA + API failure.
         repo_dir = self.root / "repo"
@@ -641,7 +668,7 @@ class CheckAcceptance(Case):
 
         def entry_for(sid: str) -> dict:
             s = self.spec[sid]
-            return {"description": s["description"], "smoke": s["smoke"], "given": s["given"], "when": s["when"], "then": s["then"]}
+            return {"description": s["description"], "given": s["given"], "when": s["when"], "then": s["then"]}
 
         # Commit 1 (PR #5): adds AC-1.S1 only
         (repo_dir / ".devflow" / "scenarios.json").write_text(json.dumps({A1S1: entry_for(A1S1)}, ensure_ascii=False))
@@ -664,8 +691,8 @@ class CheckAcceptance(Case):
         }
         self.df.pr_meta = lambda repo, n: dict(prs[n])
         pr5_run = wf_run(101, "ci.yml", "pull_request", sha1, "feat-1")
-        pr6_run = wf_run(102, "ci.yml", "pull_request", sha2, "feat-2")
-        dep_run = wf_run(200, "deploy.yml", "push", sha2, "main")
+        pr6_run = wf_run(102, "ci.yml", "pull_request", sha2, "feat-2", pr=6)
+        dep_run = wf_run(200, "deploy.yml", "workflow_dispatch", sha2, "main")
         int_run = wf_run(300, "ci.yml", "workflow_dispatch", sha2, "main")
         self.gh.tip = sha2
         self.gh.compare[(sha1, sha2)] = "ahead"
@@ -694,7 +721,7 @@ class CheckAcceptance(Case):
                     },
                 },
             },
-            200: {f"devflow-evidence-deploy-{sha2}-1": self.evidence("deploy", sha2, dep_run, [self.scenario(A1S2)])},
+            200: {f"devflow-evidence-deploy-{sha2}-1": self.evidence("deploy", sha2, dep_run, [])},
             300: {f"devflow-evidence-integration-{sha2}-1": self.evidence("integration", sha2, int_run, [self.scenario(A1S1), self.scenario(A1S2)])},
         }
         with tempfile.TemporaryDirectory() as tmp:
@@ -711,17 +738,17 @@ class CheckAcceptance(Case):
         self.gh.tip = sha3
         self.gh.compare[(sha1, sha3)] = "ahead"
         self.gh.compare[(sha2, sha3)] = "ahead"
-        dep3 = wf_run(201, "deploy.yml", "push", sha3, "main")
+        dep3 = wf_run(201, "deploy.yml", "workflow_dispatch", sha3, "main")
         int3 = wf_run(301, "ci.yml", "workflow_dispatch", sha3, "main")
         self.gh.runs = {"ci.yml": [pr5_run, pr6_run, int3], "deploy.yml": [dep3]}
-        self.gh.artifacts[201] = {f"devflow-evidence-deploy-{sha3}-1": self.evidence("deploy", sha3, dep3, [self.scenario(A1S2)])}
+        self.gh.artifacts[201] = {f"devflow-evidence-deploy-{sha3}-1": self.evidence("deploy", sha3, dep3, [])}
         self.gh.artifacts[301] = {f"devflow-evidence-integration-{sha3}-1": self.evidence("integration", sha3, int3, [self.scenario(A1S1), self.scenario(A1S2)])}
         with tempfile.TemporaryDirectory() as tmp:
             rep_bad = self.df.check_acceptance("b", EPIC, [5, 6], review=False, evidence=[], tmp=Path(tmp))
         self.assertEqual([r["verdict"] for r in rep_bad["criteria"]], ["FAIL"])
         self.assertTrue(any("改寫後的不同結果" in r for r in rep_bad["criteria"][0]["reasons"]), rep_bad["criteria"])
 
-    def _configure_no_smoke_epic(self) -> None:
+    def _configure_lib_epic(self) -> None:
         self.body = (
             "## 目標\n診斷交付\n\n## 驗收\n"
             "- AC-1 [lib] 診斷回執只補白名單欄位\n"
@@ -734,22 +761,20 @@ class CheckAcceptance(Case):
         self.pr["body"] = f"Diagnostics only.\n\nCovers: {A1S1}\n"
         self.spec = {s["id"]: s for a in self.df.acceptance_spec(EPIC, self.body) for s in a["scenarios"]}
         self.base = {A1S1: "red"}
-        self.ids = {"pr": [A1S1], "deploy": [], "integration": [A1S1]}
-        self.deploy_artifact = {
-            f"devflow-evidence-deploy-{D}-1": {"deploy-smoke.json": {"kind": "deploy-smoke", "head_sha": D, "ok": True}},
-        }
+        self.ids = {"pr": [A1S1], "integration": [A1S1]}
 
-    def test_no_smoke_scenarios_passes_without_deploy_acceptance_json(self) -> None:
-        self._configure_no_smoke_epic()
+    def test_deployment_receipt_does_not_need_scenario_results(self) -> None:
+        self._configure_lib_epic()
         code, rep = self.check()
         rows = self.rows(rep)
         self.assertEqual(code, 0, rep)
         self.assertEqual(rep["deploy_sha"], D)
         self.assertEqual((rows["AC-1"]["verdict"], rows["AC-2"]["verdict"]), ("PASS", "PASS"))
-        self.assertIsNone(rows["AC-1"]["scenarios"][0]["deploy"])
+        self.assertNotIn("deploy", rows["AC-1"]["scenarios"][0])
+        self.assertEqual(rep["deployment"]["source_sha"], D)
 
-    def test_no_smoke_scenarios_still_fails_when_deploy_run_failed_or_missing(self) -> None:
-        self._configure_no_smoke_epic()
+    def test_lib_epic_still_requires_successful_deploy_run(self) -> None:
+        self._configure_lib_epic()
         self.deploy_run["conclusion"] = "failure"
         code, rep = self.check()
         rows = self.rows(rep)
@@ -762,11 +787,16 @@ class CheckAcceptance(Case):
         self.assertEqual((code_missing, rows_missing["AC-1"]["verdict"]), (1, "FAIL"))
         self.assertTrue(any("deploy.yml run" in r for r in rows_missing["AC-1"]["reasons"]), rows_missing["AC-1"]["reasons"])
 
-    def test_smoke_scenario_still_fails_closed_when_deploy_artifact_missing_acceptance_json(self) -> None:
+    def test_smoke_receipt_is_not_deployment_evidence(self) -> None:
+        self._configure_lib_epic()
         self.deploy_artifact = {
             f"devflow-evidence-deploy-{D}-1": {"deploy-smoke.json": {"kind": "deploy-smoke", "head_sha": D, "ok": True}},
         }
-        self.assert_fails(["AC-1", "AC-2"], "沒有 acceptance.json")
+        code, rep = self.check()
+        row = self.rows(rep)["AC-1"]
+        self.assertEqual((code, rep["deploy_sha"], row["verdict"]), (1, None, "FAIL"), rep)
+        self.assertTrue(any("expected exactly one deployment.json, found 0" in reason for reason in row["reasons"]), row)
+        self.assertEqual([ac for ac, _, _ in self.decided], ["AC-2"])
 
 
 class SourceExcerpts(Case):
@@ -985,7 +1015,7 @@ class CheckAc(Case):
 
 
 class PlanUnjudged(Case):
-    def test_unavailable_decisions_hands_every_question_to_a_ship_gating_advisor(self) -> None:
+    def test_unavailable_decisions_does_not_substitute_an_advisor(self) -> None:
         def down(content, questions):
             raise self.df.DecisionsError("HTTP 500")
         self.df.decide = down
@@ -995,14 +1025,9 @@ class PlanUnjudged(Case):
         self.df.plan_rules = lambda board, epic, cards: []
         self.df.open_advisor_card = lambda board, epic, cards, findings, risky: opened.append((findings, risky)) or "t_adv"
         rep = self.df.check_plan("b", EPIC, advise=True, cards=cards)
-        self.assertEqual(len(opened), 1)
-        findings, risky = opened[0]
-        self.assertTrue(risky)
-        self.assertEqual(len(findings), len(self.df.PLAN_QUESTIONS))
+        self.assertEqual(opened, [])
         self.assertIn("HTTP 500", rep["note"])
-        # Same plan, another failure: the stable finding text is already advised, so no second [ADV].
-        self.df.check_plan("b", EPIC, advise=True, cards=cards, advised=frozenset(findings))
-        self.assertEqual(len(opened), 1)
+        self.assertIn(rep["note"], rep["gating_risks"])
 
     def test_beyond_said_is_asked_only_when_the_epic_keeps_the_users_words(self) -> None:
         asked = []
@@ -1175,7 +1200,6 @@ class PlanShipGate(Case):
         (repo_dir / "scenarios.json").write_text(json.dumps({
             f"{EPIC}/AC-1.S1": {
                 "description": "登入成功",
-                "smoke": True,
                 "given": "服務已啟動",
                 "when": "輸入正確密碼按登入",
                 "then": "進入管理頁面",
@@ -1186,7 +1210,6 @@ class PlanShipGate(Case):
         self.assertEqual([self.df.spec_problems(a) for a in spec], [[], []])
         self.assertEqual(len(spec[0]["scenarios"]), 1)
         self.assertEqual(spec[0]["scenarios"][0]["id"], f"{EPIC}/AC-1.S1")
-        self.assertTrue(spec[0]["scenarios"][0]["smoke"])
         self.assertEqual(spec[0]["scenarios"][0]["then"], "進入管理頁面")
 
     def test_body_problem_enforces_600_char_human_readable_limit_excluding_fixed_done_section(self) -> None:
@@ -1245,31 +1268,21 @@ class ClauseAcceptanceRuntime(CheckAcceptance):
             "- AC-2 [manual] 操作者授權\n"
         )
         self.pr["body"] = f"Deterministic clauses.\n\nCovers: {A1S1}\n{pr_body_extra}"
-        self.ids = {"pr": [A1S1], "deploy": [], "integration": [A1S1]}
+        self.ids = {"pr": [A1S1], "integration": [A1S1]}
         self.base = {A1S1: "red"}
         self.spec = {
             A1S1: {
                 "id": A1S1,
-                "smoke": False,
                 "description": scenarios_payload[A1S1]["description"],
                 "given": scenarios_payload[A1S1]["given"],
                 "when": scenarios_payload[A1S1]["when"],
                 "then": "；".join(c["text"] for c in scenarios_payload[A1S1]["then"]),
             }
         }
-        self.deploy_artifact = {
-            f"devflow-evidence-deploy-{D}-1": {"deploy-smoke.json": {"kind": "deploy-smoke", "head_sha": D, "ok": True}},
-        }
         self.gh.contents[(".devflow/scenarios.json", H)] = scenarios_payload
         self.gh.contents[(".devflow/scenarios.json", D)] = scenarios_payload
-        self.gh.contents[(".devflow/config.env", H)] = {
-            "content": "DEVFLOW_REQUIRE_THEN_CLAUSES=true\n",
-            "encoding": "utf-8",
-        }
-        self.gh.contents[(".devflow/config.env", D)] = {
-            "content": "DEVFLOW_REQUIRE_THEN_CLAUSES=true\n",
-            "encoding": "utf-8",
-        }
+        self.gh.contents[(".devflow/config.env", H)] = "DEVFLOW_REQUIRE_THEN_CLAUSES=true\n"
+        self.gh.contents[(".devflow/config.env", D)] = self.gh.config + "DEVFLOW_REQUIRE_THEN_CLAUSES=true\n"
 
         default_head = {
             "tests/test_diag.py::DiagTests::test_first_failure": {"status": "passed"},
@@ -1313,7 +1326,6 @@ class ClauseAcceptanceRuntime(CheckAcceptance):
         scenarios_payload = {
             A1S1: {
                 "description": "首錯診斷與拒收保護",
-                "smoke": False,
                 "given": "既有語音通道與合成失效",
                 "when": "重放首錯並注入非法欄位",
                 "then": [
@@ -1401,7 +1413,6 @@ class ClauseAcceptanceRuntime(CheckAcceptance):
         scenarios_manual = {
             A1S1: {
                 "description": "含人工子句",
-                "smoke": False,
                 "given": "既有語音通道",
                 "when": "執行驗證",
                 "then": [

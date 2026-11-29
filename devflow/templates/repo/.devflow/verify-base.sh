@@ -42,8 +42,7 @@ tar -C "$head" --exclude=.devflow/evidence --exclude=.devflow/evidence-base --ex
   --exclude=node_modules -cf - .devflow | tar -C "$tree" -xf -
 cd "$tree"
 
-port=$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
-export DEVFLOW_ONLY="$ids" DEVFLOW_SMOKE='' DEVFLOW_PROJECT="$project" DEVFLOW_UP_PORT="$port"
+export DEVFLOW_ONLY="$ids" DEVFLOW_PROJECT="$project"
 export DEVFLOW_IMAGE="devflow-ci/${DEVFLOW_APP}:base-${base:0:12}"
 up_env="$tmp/up.env"
 : >"$up_env"

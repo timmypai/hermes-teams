@@ -1,13 +1,9 @@
-name: quality
-# ub-mode "Then Make it Right" evidence: crapper (CRAP), dryer (duplication), mutator (mutation).
-# Separate workflow on purpose: it is never part of the required `devflow-ci` check, and
-# continue-on-error keeps a tool failure from marking the PR red. Results are evidence for the
-# developer and reviewer (artifact devflow-quality-<sha> + run summary), not a merge gate.
-# Third-party tools run only here (GitHub-hosted, read-only token, pinned commits), never in Hermes.
+name: advisory metrics
+# Independent evidence for the reviewer, never the required project lint (`ci.yml` / `quality`).
 on:
   pull_request:
   push:
-    branches-ignore: [main, master]
+    branches: ['**']
   workflow_dispatch:
 
 permissions:
@@ -18,14 +14,15 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  quality:
+  metrics:
     runs-on: ubuntu-latest
-    continue-on-error: true
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
@@ -40,15 +37,43 @@ jobs:
             git -C "$d" checkout -q FETCH_HEAD
             "$d/${t%%:*}" --help >/dev/null   # first run creates the tool's .venv
           done
-      - name: quality
+      - name: complexity, duplication and mutation evidence
         env:
           UB_TOOLS: ${{ runner.temp }}/ub
           QUALITY_BASE: origin/${{ github.base_ref || github.event.repository.default_branch }}
-        run: bash .devflow/quality.sh
+        run: |
+          mkdir -p .metrics
+          cov=(--no-coverage)
+          if [[ -x .devflow/coverage.sh ]]; then
+            .devflow/coverage.sh >.metrics/coverage.txt 2>&1
+            cov=(--use-existing-coverage)
+          fi
+          "$UB_TOOLS/crapper/crapper" "${cov[@]}" >.metrics/crap.txt 2>&1
+          "$UB_TOOLS/dryer/dryer" --threshold 0.8 >.metrics/dry.txt 2>&1
+          git diff --name-only --diff-filter=AM -z "$QUALITY_BASE"...HEAD >"$RUNNER_TEMP/changed-files"
+          changed=()
+          while IFS= read -r -d '' path; do
+            [[ $path =~ \.(py|ts|tsx|js|jsx|mjs|cjs|go|rs|java|clj|cljs|cljc)$ ]] || continue
+            [[ $path =~ (^|/)(tests?|spec|vendor|node_modules|target)/|(^|/)(test_[^/]*|[^/]*_test\.[a-z]+|[^/]*\.(test|spec)\.[a-z]+)$ ]] && continue
+            changed+=("$path")
+          done <"$RUNNER_TEMP/changed-files"
+          if [[ ! -x .devflow/coverage.sh ]]; then
+            echo "mutation not measured: configure .devflow/coverage.sh" >.metrics/mutate.txt
+          elif ((${#changed[@]})); then
+            rc=0
+            "$UB_TOOLS/mutator/mutator" "${cov[@]}" --test-command 'bash .devflow/test.sh' "${changed[@]}" >.metrics/mutate.txt 2>&1 || rc=$?
+            echo "exit $rc (0 all killed, 2 baseline tests failed, 3 survivors)" >>.metrics/mutate.txt
+            [[ $rc == 0 || $rc == 3 ]] || exit "$rc"
+          else
+            echo "no changed source files" >.metrics/mutate.txt
+          fi
+          for metric in crap dry mutate; do
+            { echo "### $metric (advisory)"; echo '```'; tail -n 40 ".metrics/$metric.txt"; echo '```'; } >>"$GITHUB_STEP_SUMMARY"
+          done
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: devflow-quality-${{ github.sha }}
+          name: devflow-quality-${{ github.event.pull_request.head.sha || github.sha }}
           path: .metrics
           if-no-files-found: ignore
           include-hidden-files: true

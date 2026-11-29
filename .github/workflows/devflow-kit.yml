@@ -1,34 +1,101 @@
 name: devflow-kit
-# devflow 本身的檢查：腳本 lint、範本 workflow lint、檢查器單元測試。
+# Kit CI proves local kit behavior only; neither unit fixtures nor disposable containers are a site deployment.
 on:
   pull_request:
-    paths: ["devflow/**", "host/**", ".github/workflows/devflow-kit.yml"]
+    paths: ["devflow/**", "host/**", "review-kit-pr.sh", "deploy-kit.sh", ".github/workflows/devflow-kit.yml"]
   push:
     branches: [main]
-    paths: ["devflow/**", "host/**", ".github/workflows/devflow-kit.yml"]
+    paths: ["devflow/**", "host/**", "review-kit-pr.sh", "deploy-kit.sh", ".github/workflows/devflow-kit.yml"]
 permissions:
   contents: read
 jobs:
-  kit:
+  local-contracts:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
       - name: shellcheck
-        run: shellcheck -S warning devflow/templates/repo/.devflow/*.sh devflow/tests/*.sh host/*.sh
+        run: shellcheck -S warning devflow/templates/repo/.devflow/*.sh devflow/tests/*.sh host/*.sh review-kit-pr.sh deploy-kit.sh
       - name: actionlint (template workflows)
         run: |
-          bash <(curl -sSfL https://raw.githubusercontent.com/rhysd/actionlint/v1.7.7/scripts/download-actionlint.bash) 1.7.7
+          tools=$(mktemp -d)
+          curl -q --fail --silent --show-error --location --max-time 60 --output "$tools/actionlint.tar.gz" https://github.com/rhysd/actionlint/releases/download/v1.7.7/actionlint_1.7.7_linux_amd64.tar.gz
+          printf '%s  %s\n' '023070a287cd8cccd71515fedc843f1985bf96c436b7effaecce67290e7e0757' "$tools/actionlint.tar.gz" | sha256sum --check
+          tar -xzf "$tools/actionlint.tar.gz" -C "$tools" actionlint
           # self-hosted label `devflow` is defined by the runner, not GitHub.
           printf 'self-hosted-runner:\n  labels: [devflow]\n' > /tmp/actionlint.yaml
-          ./actionlint -config-file /tmp/actionlint.yaml devflow/templates/repo/.github/workflows/*.yml .github/workflows/devflow-kit.yml
-      - name: unit tests
-        run: python3 -m unittest discover -s devflow/tests -v
-      - name: review-kit-pr merges only the approved head
+          "$tools/actionlint" -config-file /tmp/actionlint.yaml devflow/templates/repo/.github/workflows/*.yml .github/workflows/devflow-kit.yml
+      - name: Install project test runner
+        run: |
+          python3 -m pip install --only-binary=:all: pytest==8.3.5
+      - name: Select trusted, immutable test toolchain for isolated preflight
+        env:
+          IMAGE: ${{ vars.DEVFLOW_KIT_TEST_IMAGE }}
+        run: |
+          if [[ $IMAGE != *@sha256:* || ! ${IMAGE##*@sha256:} =~ ^[a-f0-9]{64}$ ]]; then
+            echo 'Not run: configure DEVFLOW_KIT_TEST_IMAGE by digest (Python, pytest, git, bash and the native Hermes SDK).' >&2
+            exit 1
+          fi
+          docker pull "$IMAGE"
+          id=$(docker image inspect --format '{{.Id}}' "$IMAGE")
+          echo "DEVFLOW_PREFLIGHT_IMAGE=$id" >> "$GITHUB_ENV"
+      - name: Real Git, SQLite, native lint and product test commands
+        env:
+          DOCKER_HOST: unix:///var/run/docker.sock
+        run: python3 devflow/tests/kit_suite.py local
+      - name: Pipeline logic regressions (GitHub fixtures, not delivery evidence)
+        env:
+          DOCKER_HOST: unix:///var/run/docker.sock
+        run: python3 devflow/tests/kit_suite.py local-regressions
+      - name: Local review approval and config policy (no GitHub or SSH)
         run: bash devflow/tests/review_kit_pr.sh
       - name: runner-host never follows container-planted symlinks as root
         run: bash devflow/tests/runner_host.sh
-      - name: deploy scenarios (success, build fail, health fail, verify fail, rollback to the full release, stale :live tag)
+      - name: Disposable Docker integration (health, deployed image/revision, rollback)
         run: bash devflow/tests/deploy_scenarios.sh
+  fixture-regressions:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Native SDK transactions, then separate logic regressions (not deployment evidence)
+        env:
+          # Site-provided public test image with Python, pytest, git, bash and the compatible native Hermes SDK.
+          # Never point this job at an installed site, a deployment runner, or a credential-bearing volume.
+          IMAGE: ${{ vars.DEVFLOW_KIT_TEST_IMAGE }}
+          SDK_PYTHON: ${{ vars.DEVFLOW_KIT_TEST_PYTHON }}
+        run: |
+          if [[ $IMAGE != *@sha256:* || ! ${IMAGE##*@sha256:} =~ ^[a-f0-9]{64}$ || $SDK_PYTHON != /* ]]; then
+            echo 'Not run: configure DEVFLOW_KIT_TEST_IMAGE (immutable digest) and DEVFLOW_KIT_TEST_PYTHON (absolute SDK interpreter).' >&2
+            exit 1
+          fi
+          for group in native regressions; do
+            echo "::group::$group"
+            docker run --rm --network none --cap-drop ALL --security-opt no-new-privileges \
+              --read-only --tmpfs /tmp:rw,exec,nosuid,nodev,mode=1777 \
+              --user "$(id -u):$(id -g)" --volume "$GITHUB_WORKSPACE:/src:ro" --workdir /src \
+              --env HOME=/tmp --env PYTHONDONTWRITEBYTECODE=1 --env "DEVFLOW_TEST_HERMES_PY=$SDK_PYTHON" \
+              --entrypoint "$SDK_PYTHON" "$IMAGE" devflow/tests/kit_suite.py "$group"
+            echo "::endgroup::"
+          done
+  kit:
+    if: ${{ always() }}
+    needs: [local-contracts, fixture-regressions]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require both checks and report their scope
+        env:
+          LOCAL: ${{ needs.local-contracts.result }}
+          REGRESSIONS: ${{ needs.fixture-regressions.result }}
+        run: |
+          {
+            echo "Local kit contracts: $LOCAL"
+            echo "Logic regressions: $REGRESSIONS (test doubles are not evidence of external actions)"
+            echo "Not run by this workflow: site Hermes dispatch, authenticated GitHub/SSH, model calls, or production deployment."
+          } >> "$GITHUB_STEP_SUMMARY"
+          [[ $LOCAL == success && $REGRESSIONS == success ]]

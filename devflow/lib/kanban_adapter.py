@@ -11,7 +11,6 @@ import re
 import sqlite3
 import subprocess
 import sys
-import time
 from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
@@ -220,10 +219,23 @@ def replay_from(run_fn: Callable, hermes_py: str, boards_dir: Path, board: str, 
     return p.stdout.strip() == "1"
 
 
+def _native_write(run_fn: Callable, hermes_py: str, code: str, db: Path, tid: str, *args: str) -> int:
+    """A successful Hermes transaction prints its row count or event id. Never replay a failed write."""
+    if not db.is_file():
+        raise RuntimeError(f"Hermes writer for {db.parent.name}/{tid}: board database unavailable")
+    try:
+        p = run_fn([hermes_py, "-c", code, str(db), tid, *args], check=False)
+    except OSError as err:
+        raise RuntimeError(f"Hermes writer for {db.parent.name}/{tid}: {err}") from err
+    out = p.stdout.strip()
+    if p.returncode != 0 or not out.isascii() or not out.isdecimal():
+        detail = (p.stderr or out).strip()[-300:] or "missing write result"
+        raise RuntimeError(f"Hermes writer for {db.parent.name}/{tid}: exit {p.returncode}: {detail}")
+    return int(out)
+
+
 def enable_goal_mode(run_fn: Callable, hermes_py: str, boards_dir: Path, board: str, tid: str) -> bool:
     db = boards_dir / board / "kanban.db"
-    if not db.exists():
-        return False
     code = (
         "import sys\n"
         "from pathlib import Path\n"
@@ -233,81 +245,41 @@ def enable_goal_mode(run_fn: Callable, hermes_py: str, boards_dir: Path, board: 
         "    with kb.write_txn(c):\n"
         "        cur = c.execute(\n"
         "            \"UPDATE tasks SET goal_mode = 1 WHERE id = ? \"\n"
-        "            \"AND status NOT IN ('done', 'archived') AND NOT goal_mode\",\n"
+        "            \"AND status IN ('todo', 'ready', 'scheduled') AND NOT goal_mode \"\n"
+        "            \"AND NOT EXISTS (SELECT 1 FROM task_events WHERE task_id = tasks.id AND kind = 'claimed')\",\n"
         "            (sys.argv[2],),\n"
         "        )\n"
-        "        print(cur.rowcount)\n"
+        "    print(cur.rowcount)\n"
         "finally:\n"
         "    c.close()\n"
     )
-    try:
-        p = run_fn([hermes_py, "-c", code, str(db), tid], check=False)
-    except FileNotFoundError:
-        with closing(sqlite3.connect(db)) as c, c:
-            cur = c.execute(
-                "UPDATE tasks SET goal_mode = 1 WHERE id = ? AND status NOT IN ('done', 'archived') AND NOT goal_mode",
-                (tid,),
-            )
-            return cur.rowcount == 1
-    if p.returncode != 0:
-        print(f"devflow: enable_goal_mode failed for {board}/{tid}: {(p.stderr or p.stdout).strip()[-200:]}",
-              file=sys.stderr)
-        return False
-    return p.stdout.strip() == "1"
+    return _native_write(run_fn, hermes_py, code, db, tid) == 1
 
 
 def edit_task_body(hermes_py: str, boards_dir: Path, board: str, tid: str, body: str) -> bool:
-    """Persist updated `tasks.body` atomically via Hermes `edit_task` when installed, else SQLite txn."""
+    """Persist the body through Hermes; an unavailable or uncertain writer is a failure."""
     db = boards_dir / board / "kanban.db"
-    if not db.exists():
-        return False
-    if hermes_py and Path(hermes_py).is_file():
-        code = (
-            "import sys\n"
-            "from pathlib import Path\n"
-            "from hermes_cli import kanban_db_connect as k, kanban_db as kb\n"
-            "c = k.connect(Path(sys.argv[1]))\n"
-            "try:\n"
-            "    ok = kb.edit_task(c, sys.argv[2], body=sys.argv[3])\n"
-            "    print(1 if ok else 0)\n"
-            "finally:\n"
-            "    c.close()\n"
-        )
-        env = {k: v for k, v in os.environ.items() if not k.startswith("HERMES_KANBAN")}
-        p = subprocess.run(
-            [hermes_py, "-c", code, str(db), tid, body],
-            env=env,
-            text=True,
-            capture_output=True,
-            check=False,
-        )
-        if p.returncode != 0:
-            print(
-                f"devflow: edit_task_body failed for {board}/{tid}: {(p.stderr or p.stdout).strip()[-200:]}",
-                file=sys.stderr,
-            )
-            return False
-        return p.stdout.strip() == "1"
+    code = (
+        "import sys\n"
+        "from pathlib import Path\n"
+        "from hermes_cli import kanban_db_connect as k, kanban_db as kb\n"
+        "c = k.connect(Path(sys.argv[1]))\n"
+        "try:\n"
+        "    ok = kb.edit_task(c, sys.argv[2], body=sys.argv[3])\n"
+        "    print(1 if ok else 0)\n"
+        "finally:\n"
+        "    c.close()\n"
+    )
+    env = {key: value for key, value in os.environ.items() if not key.startswith("HERMES_KANBAN")}
 
-    with closing(sqlite3.connect(db)) as c, c:
-        cur = c.execute("UPDATE tasks SET body = ? WHERE id = ?", (body, tid))
-        if cur.rowcount != 1:
-            return False
-        tables = {r[0] for r in c.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-        if "task_events" in tables:
-            cols = {r[1] for r in c.execute("PRAGMA table_info(task_events)")}
-            payload = json.dumps({"fields": ["body"]}, ensure_ascii=False)
-            if {"task_id", "kind", "payload", "created_at"}.issubset(cols):
-                c.execute(
-                    "INSERT INTO task_events (task_id, kind, payload, created_at) VALUES (?,?,?,?)",
-                    (tid, "edited", payload, int(time.time())),
-                )
-            elif {"task_id", "kind", "payload"}.issubset(cols):
-                c.execute(
-                    "INSERT INTO task_events (task_id, kind, payload) VALUES (?,?,?)",
-                    (tid, "edited", payload),
-                )
-        return True
+    def run_write(args: list[str], *, check: bool) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(args, env=env, text=True, capture_output=True, check=check)
+
+    try:
+        return _native_write(run_write, hermes_py, code, db, tid, body) == 1
+    except RuntimeError as err:
+        print(f"devflow: edit_task_body failed: {err}", file=sys.stderr)
+        return False
 
 
 def mark_plan_needs_input(
@@ -326,48 +298,20 @@ def mark_plan_needs_input(
         "            \"block_kind = 'needs_input' WHERE id = ? AND status NOT IN ('done', 'archived')\",\n"
         "            (sys.argv[2],),\n"
         "        )\n"
-        "        if cur.rowcount != 1:\n"
-        "            sys.exit(2)\n"
-        "        kb._append_event(c, sys.argv[2], 'blocked', {'kind': 'needs_input', 'reason': sys.argv[3]})\n"
-        "        eid = c.execute('SELECT last_insert_rowid()').fetchone()[0]\n"
-        "    print(eid)\n"
+        "        eid = None\n"
+        "        if cur.rowcount == 1:\n"
+        "            kb._append_event(c, sys.argv[2], 'blocked', {'kind': 'needs_input', 'reason': sys.argv[3]})\n"
+        "            eid = c.execute('SELECT last_insert_rowid()').fetchone()[0]\n"
+        "    print(eid if eid is not None else 0)\n"
         "finally:\n"
         "    c.close()\n"
     )
-    p = None
     try:
-        p = run_fn([hermes_py, "-c", code, str(db), epic, reason], check=False)
-    except FileNotFoundError:
-        p = None
-    if p is not None and p.returncode == 0 and p.stdout.strip().isdigit():
-        return int(p.stdout.strip()), False
-    if p is not None and p.returncode == 2:
-        return None, False
-    if db.exists():
-        try:
-            with closing(sqlite3.connect(db)) as c, c:
-                cur = c.execute(
-                    "UPDATE tasks SET status = CASE WHEN status IN ('todo', 'ready', 'scheduled') THEN 'blocked' ELSE status END, "
-                    "block_kind = 'needs_input' WHERE id = ? AND status NOT IN ('done', 'archived')",
-                    (epic,),
-                )
-                if cur.rowcount != 1:
-                    return (0, False) if (p is not None and p.returncode == 0) else (None, False)
-                ev = c.execute(
-                    "INSERT INTO task_events (task_id, kind, payload, created_at) VALUES (?, 'blocked', ?, ?)",
-                    (epic, json.dumps({"kind": "needs_input", "reason": reason}, ensure_ascii=False), int(time.time())),
-                )
-                return int(ev.lastrowid or 0), False
-        except sqlite3.Error as err:
-            if p is not None and p.returncode == 0:
-                return 0, False
-            print(f"devflow: plan rule escalation sqlite fallback for {board}/{epic} failed: {err}", file=sys.stderr)
-            return None, True
-    if p is not None and p.returncode != 0:
-        print(f"devflow: plan rule escalation for {board}/{epic} failed: "
-              f"{(p.stderr or p.stdout).strip()[-300:]}", file=sys.stderr)
+        eid = _native_write(run_fn, hermes_py, code, db, epic, reason)
+    except RuntimeError as err:
+        print(f"devflow: plan escalation failed: {err}", file=sys.stderr)
         return None, True
-    return (0, False) if p is not None else (None, False)
+    return eid or None, False
 
 
 def mark_triage_needs_input(
@@ -385,62 +329,21 @@ def mark_triage_needs_input(
         "            \"AND (block_kind IS NULL OR block_kind NOT IN ('needs_input', 'capability'))\",\n"
         "            (sys.argv[2],),\n"
         "        )\n"
-        "        if cur.rowcount != 1:\n"
-        "            sys.exit(2)\n"
-        "        kb._append_event(c, sys.argv[2], 'blocked', {'kind': 'needs_input', 'reason': sys.argv[3]})\n"
-        "        eid = c.execute('SELECT last_insert_rowid()').fetchone()[0]\n"
+        "        eid = 0\n"
+        "        if cur.rowcount == 1:\n"
+        "            kb._append_event(c, sys.argv[2], 'blocked', {'kind': 'needs_input', 'reason': sys.argv[3]})\n"
+        "            eid = c.execute('SELECT last_insert_rowid()').fetchone()[0]\n"
         "    print(eid)\n"
         "finally:\n"
         "    c.close()\n"
     )
-    p = run_fn([hermes_py, "-c", code, str(boards_dir / board / "kanban.db"), task_id, reason], check=False)
-    if p.returncode != 0:
-        if p.returncode != 2:
-            print(f"devflow: stalled triage escalation for {board}/{task_id} failed: "
-                  f"{(p.stderr or p.stdout).strip()[-300:]}", file=sys.stderr)
-            return None, True
-        return None, False
-    out = p.stdout.strip()
-    return (int(out), False) if out.isdigit() else (None, True)
-
-
-def _hold_task_dependency_sqlite(
-    db: Path,
-    task_id: str,
-    reason: str,
-    *,
-    allow_review: bool,
-) -> int:
-    with closing(sqlite3.connect(db)) as c, c:
-        if allow_review:
-            cur = c.execute(
-                "UPDATE tasks SET status = 'blocked', block_kind = 'dependency' "
-                "WHERE id = ? AND status = 'review'",
-                (task_id,),
-            )
-            if cur.rowcount == 1:
-                payload = {
-                    "kind": "dependency",
-                    "reason": reason,
-                    "source_status": "review",
-                    "resume_status": "review",
-                }
-                c.execute(
-                    "INSERT INTO task_events (task_id, kind, payload, created_at) VALUES (?, 'blocked', ?, ?)",
-                    (task_id, json.dumps(payload, ensure_ascii=False), int(time.time())),
-                )
-                return 1
-        cur = c.execute(
-            "UPDATE tasks SET status = 'blocked', block_kind = 'dependency' "
-            "WHERE id = ? AND status IN ('todo', 'ready', 'scheduled')",
-            (task_id,),
-        )
-        if cur.rowcount == 1:
-            c.execute(
-                "INSERT INTO task_events (task_id, kind, payload, created_at) VALUES (?, 'blocked', ?, ?)",
-                (task_id, json.dumps({"kind": "dependency", "reason": reason}, ensure_ascii=False), int(time.time())),
-            )
-        return cur.rowcount
+    db = boards_dir / board / "kanban.db"
+    try:
+        eid = _native_write(run_fn, hermes_py, code, db, task_id, reason)
+    except RuntimeError as err:
+        print(f"devflow: stalled triage escalation failed: {err}", file=sys.stderr)
+        return None, True
+    return eid or None, False
 
 
 def hold_task_dependency(
@@ -453,22 +356,12 @@ def hold_task_dependency(
     *,
     allow_review: bool = False,
 ) -> tuple[bool, bool]:
-    """Durably park a pending card in `blocked (dependency)` (plus `review` cards when
-    `allow_review=True`). Returns `(held_or_already_blocked, transient_failure)`."""
+    """Park a pending card (or a review card with `allow_review`) in `blocked (dependency)`.
+
+    Returns `(newly_held, transient_failure)` and remembers review as the resume status.
+    """
     db = boards_dir / board / "kanban.db"
-    review_branch = (
-        "        cur = c.execute(\n"
-        "            \"UPDATE tasks SET status = 'blocked', block_kind = 'dependency' \"\n"
-        "            \"WHERE id = ? AND status = 'review'\",\n"
-        "            (sys.argv[2],),\n"
-        "        )\n"
-        "        if cur.rowcount == 1:\n"
-        "            kb._append_event(c, sys.argv[2], 'blocked', {'kind': 'dependency', 'reason': sys.argv[3], 'source_status': 'review', 'resume_status': 'review'})\n"
-        "            held = 1\n"
-        "        else:\n"
-        if allow_review
-        else "        if True:\n"
-    )
+    eligible = "('todo', 'ready', 'scheduled', 'review')" if allow_review else "('todo', 'ready', 'scheduled')"
     code = (
         "import sys\n"
         "from pathlib import Path\n"
@@ -476,35 +369,24 @@ def hold_task_dependency(
         "c = k.connect(Path(sys.argv[1]))\n"
         "try:\n"
         "    with kb.write_txn(c):\n"
-        "        held = 0\n"
-        + review_branch
-        + "            cur = c.execute(\n"
-        "                \"UPDATE tasks SET status = 'blocked', block_kind = 'dependency' \"\n"
-        "                \"WHERE id = ? AND status IN ('todo', 'ready', 'scheduled')\",\n"
-        "                (sys.argv[2],),\n"
-        "            )\n"
-        "            if cur.rowcount == 1:\n"
-        "                kb._append_event(c, sys.argv[2], 'blocked', {'kind': 'dependency', 'reason': sys.argv[3]})\n"
-        "                held = 1\n"
-        "        print(held)\n"
+        "        row = c.execute('SELECT status FROM tasks WHERE id = ?', (sys.argv[2],)).fetchone()\n"
+        "        cur = c.execute(\n"
+        "            \"UPDATE tasks SET status = 'blocked', block_kind = 'dependency' \"\n"
+        f"            \"WHERE id = ? AND status IN {eligible}\",\n"
+        "            (sys.argv[2],),\n"
+        "        )\n"
+        "        if cur.rowcount == 1:\n"
+        "            event = {'kind': 'dependency', 'reason': sys.argv[3]}\n"
+        "            if row[0] == 'review':\n"
+        "                event.update(source_status='review', resume_status='review')\n"
+        "            kb._append_event(c, sys.argv[2], 'blocked', event)\n"
+        "    print(cur.rowcount)\n"
         "finally:\n"
         "    c.close()\n"
     )
-    p = None
     try:
-        p = run_fn([hermes_py, "-c", code, str(db), task_id, reason], check=False)
-    except FileNotFoundError:
-        p = None
-    if p is not None and p.returncode == 0 and p.stdout.strip().isdigit():
-        return p.stdout.strip() == "1", False
-    if db.exists():
-        try:
-            return _hold_task_dependency_sqlite(db, task_id, reason, allow_review=allow_review) == 1, False
-        except sqlite3.Error as err:
-            print(f"devflow: hold_task_dependency sqlite fallback for {board}/{task_id} failed: {err}", file=sys.stderr)
-            return False, True
-    if p is not None and p.returncode != 0:
-        print(f"devflow: hold_task_dependency for {board}/{task_id} failed: "
-              f"{(p.stderr or p.stdout).strip()[-300:]}", file=sys.stderr)
+        changed = _native_write(run_fn, hermes_py, code, db, task_id, reason)
+    except RuntimeError as err:
+        print(f"devflow: dependency hold failed: {err}", file=sys.stderr)
         return False, True
-    return False, False
+    return changed == 1, False

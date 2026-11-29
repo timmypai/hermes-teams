@@ -12,42 +12,40 @@ metadata:
 
 一個 repo = 一個 Kanban board；卡片與依賴就是流程，dispatcher 依依賴自動派工。聊天紀錄、本機筆記、輪詢都不是交接。
 
-## 1. 權威層級（以寫在哪裡判斷，不猜測）
-`安全紅線（不洩密、不破壞正式資料、不未核准部署） > ① EPIC「## 使用者原話」或標註「使用者 <日期> 決定／核准」的條目 > ② devflow 契約與流程 > ③ repo 內 AGENTS.md／docs／通用方法論`
-- ① 必照做，做不到就 `kanban_block` 問使用者，不自行略過。
-- ③ 只遵守程式碼風格、測試與既有模組邊界；**嚴禁為 ③ 新增 AC、開卡、或改寫 devflow 的角色分工與送審流程**，差異記進 summary `followups` 一行即可。
+## 1. 權威與授權
+- 先讀 repo 的 `AGENTS.md`、適用的強制安全、審查、分支、發布／部署政策及 `.devflow` 契約。EPIC 的使用者原話與決定界定目標和本次授權；devflow 在這些限制內安排角色與交接。不把未抄錄的政策當豁免，不把代理偏好當新要求，也不自行擴張產品範圍。
+- 要求與強制政策不相容就停在該動作，引用政策請有權者決定。送審、獨立核准、合併、發布、部署、回滾是不同授權；實際部署或回滾要有該 repo、目標環境、確切版本與動作的具體授權。`[SHIP]`、CI 綠、環境設定或合併許可都不能代替。
 
-## 2. 邊界與授權上限（`Allow-Write:`／相容 `Mode:`，預設開放全鏈）
-- **單一動態引擎**：流程不寫死步驟；`orchestrator` 依實際未知與證據動態拆解 DAG（未知真因先探索 `[RES]`/`[ARCH]`，確認後開交付卡 `[DEV]`/`[OPS]`/`[SHIP]`）。
-- **只查不改上限**：使用者限制不可改碼時設 `Allow-Write: false`（或相容寫法 `Mode: investigate` / `review`），此時嚴禁開 `[DEV]`/`[OPS]`。
-- **探索不綁死、承諾不漏項**：還在純探索階段（只有未完成 `[RES]`/`[ARCH]`、未開交付卡）不強迫預猜 `Allowed-Scope`、預建 `[SHIP]` 或預配 AC；**一旦開出任一張交付卡（`[DEV]`/`[OPS]`/`[SHIP]`）或結束探索，必須立刻完整覆蓋所有 AC**。
-- **分段暫停**：需要分批推到特定步驟（`repro -> design -> implement -> ci -> review -> ship -> accept`）時加 `Start-At:` / `Stop-After:`，推進用 `devflow epic advance`。一旦已授權交付該階段，不再反覆重問使用者。
+## 2. 邊界與分段
+- `Allow-Write: false` 或 `Mode: investigate`／`review` 不開 `[DEV]`／`[OPS]`；預設 `deliver` 也只在已授權範圍內推進。未知真因先做 `[RES]`／`[ARCH]`，不預猜 scope 或預建出貨卡。開始交付承諾才檢齊 AC 覆蓋、情境及依賴。
+- `Pipeline:` 明訂與 `Mode` 相符的流程，`Start-At:`／`Stop-After:` 限定實際步驟（交付順序 `repro → design → implement → ci → review → ship → accept`）。到停點記 checkpoint／等待，依使用者指示用 `devflow epic advance` 推進；流程推進不代表新增權限。
+- board slug 由 `devflow repo list` 查；`devflow repo path <slug>` 是預設分支主 checkout，PR 卡由 dispatcher 準備 `wt/<task-id>` worktree。
 
 ## 3. 八種卡型與角色邊界
 | 卡片 | assignee | workspace | 交付 |
 |---|---|---|---|
 | `[EPIC]` | orchestrator | `dir` | 驗收結論（Hermes 建） |
-| `[RES]` | researcher（`scratch`，查碼/歷史）或 devops（`dir`，唯讀 `oracle-debug`）；`review` 可 reviewer（`dir`） | 成對綁定：`scratch`／`dir` | 結論 + 來源 |
-| `[ARCH]` | architect | `dir`（唯讀） | 決策 + 介面 + 檔案計畫 |
-| `[DEV]` | developer | `worktree` | PR（CI 綠、review 通過） |
-| `[OPS]` | devops | `worktree` | infra PR（同走 review） |
-| `[SHIP]` | devops | `dir` | merged sha + deploy + 整合驗收 |
-| `[ADV]` | default | `scratch` | `verdict` ok／revise（不另建 `[ADJ]` 搶修 PR） |
-| `[ADJ]` | orchestrator | `dir` | 僅跨卡重排、熔斷介入、失敗卡處理 |
+| `[RES]` | researcher（查碼／歷史）；devops（依授權讀目標證據）；`review` 模式可 reviewer | researcher `scratch`；devops／reviewer `dir` | 根因與可查證的來源 |
+| `[ARCH]` | architect | `dir`（唯讀） | 決策、介面、`target_files` |
+| `[DEV]` | developer | `worktree` | exact-head CI 的 PR；同卡獨立審查 |
+| `[OPS]` | devops | `worktree` | infra PR；同卡獨立審查 |
+| `[SHIP]` | devops | `dir` | 合併與同版整合結果；有部署才交讀回 |
+| `[ADV]` | default（租戶指定 advisor 模型） | `scratch` | 評估並交 `verdict: ok/revise`，不代表核准 |
+| `[ADJ]` | orchestrator | `dir` | 跨卡調整、熔斷或失敗卡處理 |
 
-工作卡（`[RES]`／`[ARCH]`／`[DEV]`／`[OPS]`／`[SHIP]`）只由 orchestrator 規劃建立（devops 僅在 `[SHIP]` 因程式問題失敗時建修正卡，單一 `[SHIP]` 開始後事後補丁上限 2 張）。其他角色把需求寫進 `followups`。
+工作卡由 orchestrator 規劃建立。例外：`[SHIP]` 因程式碼問題失敗時，devops 可開修正卡與接續 `[SHIP]`，原卡事後補丁上限 2 張，不回連至原 `[SHIP]`。其他角色把計畫調整寫進 `followups`。
 
-## 4. 卡片契約與交接
-- **白話給人讀 + 結構化範圍給機器查**：標題與敘述寫非工程師看得懂的目標與結果（≤ 600 字，不含固定 `## 本卡完成` 與 EPIC 的驗收／原話）；禁止在卡片或提問寫 commit SHA、CI run ID、容器旗標或長篇技術清單。
-- **`[DEV]`/`[OPS]` 在 `## 驗收` 必填**：`覆蓋：AC-n`、`Allowed-Scope: <目錄或模組 glob，不得為 * 或 **>`、`EPIC: t_xxxx`；選填 `Out-of-Scope:`（自動繼承 EPIC `## 不能碰` 路徑）、`Non-Goals:`、`Verify:`。
-- 技術證據（`pr_url`、`head_sha`、`tests`、`followups`）一律放 `kanban_complete`／`kanban_request_review` 的 `metadata`。
-- PR 卡的 `completion_contract`：`devflow repo list` 顯示 `contract=yes` 才設 `OWNER/REPO`（`metadata` 必帶 `published_pr`），`contract=no` 不設。
-- 公版交付：所有 repo 用 `.devflow/deploy.sh`、`capture.sh`、`redact.py`、`.github/workflows/deploy.yml`；專案差異只放 `.devflow/config.env`、`Dockerfile`、`deploy/compose.yml`、`.devflow/deploy-build.sh`。
+## 4. 卡片、證據與交接
+- 標題、提問與 body 寫白話目標和結果；SHA、run、容器旗標與改動檔清單放交接 metadata 或證據留言。卡片 ≤ 600 字（不含固定 `## 本卡完成` 與 EPIC 的驗收／原話／決定）。`覆蓋：`、`EPIC:`、`Allowed-Scope:`、`Out-of-Scope:`、`Verify:` 是結構化例外。
+- `[DEV]`／`[OPS]` 有固定 `## 本卡完成`、`覆蓋：AC-n`、非全域 `Allowed-Scope:`、`EPIC:`；選填 `Out-of-Scope:`（繼承 `## 不能碰`）、`Non-Goals:`、`Verify:`。先完成並讀回 repo initial contract、branch protection 與 required checks 才派 PR 卡，建卡必須 `goal_mode=true` 及 `completion_contract="OWNER/REPO"`。`contract=no`、無法讀回或方案不支援時停止，不改用無契約卡。
+- 交接前以 `devflow check handoff` 檢查 metadata。`[ARCH]` 的 `target_files` 要全部納入下游 `Allowed-Scope:`。PR 卡的 `kanban_request_review`／`kanban_complete` 必帶 `published_pr`，附實際 `head_sha`、`changed_files`（含改名兩端）、callers、測試與確切證據。`summary` 寫白話結論；作者只送同卡 review，不自己完成。
+- 自動化 AC 只用 head/base CI 與 default branch 現行 SHA 的隔離整合 CI 驗收，逐情境／子句核對版本、run、attempt、真實輸出與斷言。`deployment.json` 只驗證另行授權的正式部署讀回，不證明 AC。空跑、mock、smoke、舊 run 或口頭同意都不是 PASS。
+- `## 使用者決定` 中 `devflow answer` 寫入的 `[E#<id>]` 原文不可改寫、刪除或偽造。答覆紀錄不是 operator 核准。
 
-## 5. 推進、阻擋與紅線
-- 每次 run 結束必呼叫終結工具（`complete`／`request_review`／`request_changes`／`block`）；長操作期間 `kanban_heartbeat`。
-- `kanban_block` 只限：`capability`（缺權限／入口）、`needs_input`（產品方向、付費、破壞性操作、受保護檔核准）、`dependency`（先 `kanban_link`）。`needs_input`／`capability` 第一行固定 `問題：<一句白話>？選項：A / B（建議 A）`（≤ 150 字），之後以白話寫 `背景：`、`A：`、`B：`、`建議：`；要使用者動手時寫「請你 <動作>，做完回覆『完成』」。
-- 同卡 review 退件達 `max_review_rounds`（預設 2 輪）即熔斷，停止互踢，由 orchestrator／architect 重檢根因或請使用者定錨。
-- worker 只能用 `kanban_*` 改看板；orchestrator 需要 edit／archive／link／unlink／assign／resume 時在自己卡留 `devflow-ops` 留言。不改 Hermes 本身。
-- 正式服務畫面操作由 Bot 用 `devflow operate <slug> <op>` 完成，只有需要本人在場、登入或 MFA、同意時才問使用者。
-- 按需延伸：在 Bot Chat 回答卡片提問、執行 `approve`／`approve-plan` 時讀 `skill_view devflow-chat`；查完整指令參數時讀 `skill_view devflow-cli`。
+## 5. 推進、阻擋與身分
+- 每輪結束呼叫適用的終結工具（`complete`／`request_review`／`request_changes`／`block`），長操作用 `kanban_heartbeat`。worker 用 `kanban_*` 改看板；需 edit／archive／link／unlink／assign／resume 由 orchestrator 用 `devflow-ops`。不改 Hermes runtime 或另起 scheduler。
+- `capability` 是缺權限／工具；`needs_input` 是需要人決定或必要判斷不可取得；`dependency` 用於等待已連結的前置卡或 pipeline 停點。一般提問首行 `問題：<具體問題>？選項：A / B（建議 A）`，下列背景與後果；要使用者動手就明說「做完回覆『完成』」。核准題保留原問題與完整版本、原請求碼／計畫雜湊。
+- 受保護檔 `devflow approve` 和 `devflow approve-plan` 只由 operator 在獨立受保護 runtime 親自記錄，Bot Chat／worker 不代跑。builder、reviewer、judgment 分開身分與憑證；目錄名與 UID 檢查本身不是 OS 隔離。沒有憑證／執行隔離不作可信交付。不輸出秘密，不在有寫入憑證的環境跑 PR 程式。
+- 同卡退件到 `max_review_rounds`（預設 2）即熔斷，由 orchestrator／architect 重檢根因；計畫、卡片與回合預算照 `roles.json`，不靠重派或換模型放行。
+- 已授權的部署／正式操作只走指定的受保護 workflow；現行公版為手動 dispatch，不隨 merge 部署。與 repo 強制政策不相容就停止，不覆寫政策或使用其他通道。
+- 回答阻塞題、轉交 operator 核准、擴充 scope 或推進 pipeline：`skill_view devflow-chat`。查完整參數：`skill_view devflow-cli`。各角色額外方法論依 `roles.json` 分配，不安裝私有替代流程。

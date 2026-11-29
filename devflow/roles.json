@@ -1,9 +1,6 @@
 {
   "_comment": "devflow 角色表與宣告式政策：install.py 依此設定 7 個 Hermes profile（default = Hermes）。",
-  "gh": {
-    "builder": "/opt/data/profiles/devops/gh",
-    "reviewer": "/opt/data/profiles/reviewer/gh"
-  },
+  "gh": {"builder": "", "reviewer": "", "judgment": ""},
   "policy": {
     "port_base": 18100,
     "card_chars": 600,
@@ -15,11 +12,9 @@
     "max_review_rounds": 2,
     "max_epic_cards": 12,
     "max_diff_files": 30,
-    "advisor_retry_seconds": 30,
-    "advisor_max_retries": 6,
     "default_merge_method": "squash",
     "auto_plan_advisor": false,
-    "plan_risk_mode": "off",
+    "plan_risk_mode": "needs_input",
     "auto_flow_adj": false,
     "require_human_approval_for_protected": true,
     "require_allowed_scope": true,
@@ -216,27 +211,17 @@
           "id": "forbid_ship_merge",
           "label": "禁止或擱置標準合併",
           "patterns": [
-            "不把.{0,16}(?:核准|PR|CI).{0,16}當成.{0,12}(?:合併|部署)",
+            "不把.{0,16}(?:核准|PR|CI).{0,16}當成.{0,12}合併",
             "未另獲(?:使用者|人類|管理者)?(?:放行|授權|核准)[^。\\n;；]{0,20}(?:不|不得|禁止)[^。\\n;；]{0,16}(?:合併|merge)",
             "不合併[、，,\\s]+不(?:啟用自動合併|觸發部署|部署)",
             "(?:只|僅|先)(?:做|執行)?(?:唯讀|只讀|PR)(?:核對|檢查|驗收)[^。\\n;；]{0,24}(?:不|不得|禁止)[^。\\n;；]{0,12}(?:合併|merge)",
             "(?:禁止|不得|不|勿)(?:自行)?(?:合併\\s*PR|merge\\s*PR|執行\\s*devflow\\s+ship\\s+merge|啟用自動合併)"
           ]
         }
-      ],
-      "forbid_auto_deploy_clauses": [
-        {
-          "id": "forbid_ship_auto_deploy",
-          "label": "禁止 repo 已宣告之標準自動部署",
-          "patterns": [
-            "(?:不|不得|禁止)(?:因|為)補件(?:觸發|執行)(?:標準)?部署",
-            "未另獲(?:使用者|人類|管理者)?(?:放行|授權|核准)[^。\\n;；]{0,20}(?:不|不得|禁止)[^。\\n;；]{0,16}(?:觸發)?部署",
-            "(?:禁止|不得|不)(?:觸發|執行)(?:標準|自動)?部署"
-          ]
-        }
       ]
     }
   },
+  "fallback_providers": [],
   "worker_config": {
     "agent.max_turns": "150",
     "agent.run_budget_seconds": "2400",
@@ -245,7 +230,6 @@
     "auxiliary.background_review.enabled": "false"
   },
   "common_env": {
-    "GIT_CONFIG_GLOBAL": "/opt/data/devflow/gitconfig",
     "GH_PROMPT_DISABLED": "1",
     "GH_NO_UPDATE_NOTIFIER": "1",
     "DBUS_SESSION_BUS_ADDRESS": "disabled:"
@@ -285,12 +269,12 @@
     "SHIP": {"assignee": "devops",       "workspace": "dir"},
     "ADV":  {"assignee": "default",      "workspace": "scratch"}
   },
-  "advisor": {"model": "claude-opus-5.5", "provider": "copilot"},
+  "advisor": {"model": "", "provider": ""},
   "host": {
     "ssh": "",
-    "_comment": "實際主機 SSH 目標請設於環境變數 DEVFLOW_HOST_SSH 或執行期 /opt/data/devflow/config.json（host.ssh），不寫死於 kit repo。"
+    "_comment": "主機 SSH 目標由 DEVFLOW_HOST_SSH 或執行期 config.json 的 host.ssh 明定。"
   },
-  "decisions": {"url": "https://api.openai.com/v1/decisions", "model": "gpt-6-luna", "flag": 0.5, "pass": 0.8},
+  "decisions": {"url": "", "model": "", "flag": 0.5, "pass": 0.8},
   "pstack_always_off": ["setup-pstack", "make-bot-ui", "ketchup-video", "automate-me"],
   "obsolete_skills": {
     "root": ["goal-aligned-advisory", "hermes-talk-project-progress", "repo-evidence-custody",
@@ -306,7 +290,7 @@
   "roles": {
     "default": {
       "title": "Hermes",
-      "description": "預設 Bot：即時語音（GPT-Live）與文字入口、需求釐清、建立 Epic 卡交給 orchestrator、回報進度，並擔任 Advisor 檢查計畫是否對準使用者目標。不寫產品程式、不部署。",
+      "description": "預設 Bot：語音與文字入口、需求釐清、建立 Epic 卡交給 orchestrator、回報進度，並擔任 Advisor 檢查計畫是否對準使用者目標。不寫產品程式、不部署。",
       "auto_load": ["devflow-intake"],
       "team": ["devflow", "devflow-intake", "devflow-chat", "devflow-cli"],
       "mattpocock": ["grilling", "to-questionnaire"],
@@ -316,11 +300,8 @@
       "config": {
         "platform_toolsets.cli": "[hermes-cli, kanban, kanban_query]",
         "platform_toolsets.api_server": "[hermes-api-server, kanban, kanban_query]",
-        "voice.voice_chat_mode": "gpt-live",
         "voice.gpt_live.instructions": "一律用台灣腔調的華語說話：台灣口音、台灣用語（影片、軟體、網路、資訊、品質），不用中國大陸口音或用語；語氣自然親切，像台灣同事聊天。用台灣繁體中文口語回答，句子短、先講結論；需要查證或執行的事交給 Hermes 處理後再簡短轉述。轉述 Hermes 的提問時保留題號與建議答案，念完該輪題目就停下來等使用者回答。",
-        "hooks_auto_accept": "true",
-        "fallback_providers": "[{\"provider\": \"openai-codex\", \"model\": \"gpt-6.1-sol-900k\"}]",
-        "hooks.on_kanban_dispatch_tick": "[{\"command\": \"/opt/data/devflow/bin/devflow tick --hook\", \"timeout\": 30}]"
+        "hooks_auto_accept": "true"
       },
       "worker": false
     },
@@ -370,10 +351,8 @@
       "gh": "builder",
       "git_name": "hermes-developer",
       "config": {
-        "model.default": "gpt-6.1-sol",
         "agent.reasoning_effort": "high",
         "model.openai_runtime": "codex_app_server",
-        "model.codex_bin": "/opt/data/devflow/bin/codex-developer",
         "approvals.mode": "off"
       }
     },
@@ -386,13 +365,7 @@
       "pstack": ["blast-radius", "principle-prove-it-works", "principle-minimize-reader-load"],
       "gh": "reviewer",
       "git_name": "hermes-reviewer",
-      "plugins": ["github-copilot"],
-      "config": {
-        "model.default": "claude-opus-5.5",
-        "model.provider": "copilot",
-        "fallback_providers": "[{\"provider\": \"openai-codex\", \"model\": \"gpt-6.1-sol-900k\"}]"
-      },
-      "unset": ["model.base_url", "model.api_mode"]
+      "config": {}
     },
     "devops": {
       "title": "devops",

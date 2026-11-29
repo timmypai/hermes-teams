@@ -2,7 +2,7 @@
 
 Resolution order (highest precedence first):
   1. Environment overrides (DEVFLOW_*)
-  2. Runtime host/kit config (<DEVFLOW_ROOT>/config.json, optional)
+  2. Site configuration (DEVFLOW_CONFIG, or <DEVFLOW_ROOT>/config.json)
   3. Kit defaults in roles.json (`policy` / `host` sections)
   4. Safe built-in fallback defaults
 
@@ -201,22 +201,11 @@ DEFAULT_SHIP_CONTRACT_RULES: dict[str, Any] = {
             "id": "forbid_ship_merge",
             "label": "禁止或擱置標準合併",
             "patterns": [
-                r"不把.{0,16}(?:核准|PR|CI).{0,16}當成.{0,12}(?:合併|部署)",
+                r"不把.{0,16}(?:核准|PR|CI).{0,16}當成.{0,12}合併",
                 r"未另獲(?:使用者|人類|管理者)?(?:放行|授權|核准)[^。\n;；]{0,20}(?:不|不得|禁止)[^。\n;；]{0,16}(?:合併|merge)",
                 r"不合併[、，,\s]+不(?:啟用自動合併|觸發部署|部署)",
                 r"(?:只|僅|先)(?:做|執行)?(?:唯讀|只讀|PR)(?:核對|檢查|驗收)[^。\n;；]{0,24}(?:不|不得|禁止)[^。\n;；]{0,12}(?:合併|merge)",
                 r"(?:禁止|不得|不|勿)(?:自行)?(?:合併\s*PR|merge\s*PR|執行\s*devflow\s+ship\s+merge|啟用自動合併)",
-            ],
-        }
-    ],
-    "forbid_auto_deploy_clauses": [
-        {
-            "id": "forbid_ship_auto_deploy",
-            "label": "禁止 repo 已宣告之標準自動部署",
-            "patterns": [
-                r"(?:不|不得|禁止)(?:因|為)補件(?:觸發|執行)(?:標準)?部署",
-                r"未另獲(?:使用者|人類|管理者)?(?:放行|授權|核准)[^。\n;；]{0,20}(?:不|不得|禁止)[^。\n;；]{0,16}(?:觸發)?部署",
-                r"(?:禁止|不得|不)(?:觸發|執行)(?:標準|自動)?部署",
             ],
         }
     ],
@@ -233,11 +222,9 @@ DEFAULT_POLICY: dict[str, Any] = {
     "max_review_rounds": 2,
     "max_epic_cards": 12,
     "max_diff_files": 30,
-    "advisor_retry_seconds": 30,
-    "advisor_max_retries": 6,
     "default_merge_method": "squash",
     "auto_plan_advisor": False,
-    "plan_risk_mode": "off",
+    "plan_risk_mode": "needs_input",
     "auto_flow_adj": False,
     "require_human_approval_for_protected": True,
     "require_allowed_scope": True,
@@ -270,14 +257,44 @@ def env_values(text: str) -> dict[str, str]:
 
 
 def load_runtime_config(root: Path) -> dict[str, Any]:
-    path = root / "config.json"
-    if not path.is_file():
-        return {}
+    explicit = os.environ.get("DEVFLOW_CONFIG")
+    path = Path(explicit) if explicit is not None else root / "config.json"
+    if explicit is not None and not path.is_absolute():
+        raise ValueError("DEVFLOW_CONFIG must be an absolute path")
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
-        return data if isinstance(data, dict) else {}
-    except (OSError, ValueError):
-        return {}
+    except FileNotFoundError:
+        if explicit is None:
+            return {}
+        raise ValueError(f"DEVFLOW_CONFIG does not exist: {path}") from None
+    except (OSError, ValueError) as exc:
+        raise ValueError(f"cannot read site configuration {path}: {exc}") from exc
+    if not isinstance(data, dict):
+        raise ValueError(f"expected a configuration object in {path}")
+    return data
+
+
+def load_roles(root: Path) -> dict[str, Any]:
+    """Combine kit role assignments with site-owned identity, model and provider settings."""
+    roles = json.loads((root / "roles.json").read_text(encoding="utf-8"))
+    site = load_runtime_config(root)
+    for section in ("gh", "advisor", "decisions", "profiles"):
+        overrides = site.get(section, {})
+        if not isinstance(overrides, dict):
+            raise ValueError(f"site configuration {section} must be an object")
+        roles.setdefault(section, {}).update(overrides)
+    return roles
+
+
+def required_setting(config: dict[str, Any], section: str, key: str) -> str:
+    settings = config.get(section)
+    value = settings.get(key) if isinstance(settings, dict) else None
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"site configuration requires {section}.{key}")
+    value = value.strip()
+    if key in ("model", "provider") and value.casefold() == "auto":
+        raise ValueError(f"configure an explicit {section}.{key}, not auto")
+    return value
 
 
 def load_policy(root: Path, roles: dict[str, Any]) -> dict[str, Any]:
@@ -317,10 +334,10 @@ def load_policy(root: Path, roles: dict[str, Any]) -> dict[str, Any]:
             cfg[pol_key] = True
         elif raw in ("0", "false", "no", "off"):
             cfg[pol_key] = False
-    if (prm := os.environ.get("DEVFLOW_PLAN_RISK_MODE", "").strip().lower()) in VALID_PLAN_RISK_MODES:
+    if prm := os.environ.get("DEVFLOW_PLAN_RISK_MODE", "").strip().lower():
         cfg["plan_risk_mode"] = prm
-    elif str(cfg.get("plan_risk_mode") or "").strip().lower() not in VALID_PLAN_RISK_MODES:
-        cfg["plan_risk_mode"] = "off"
+    if not isinstance(cfg["plan_risk_mode"], str) or cfg["plan_risk_mode"] not in VALID_PLAN_RISK_MODES:
+        raise ValueError("plan_risk_mode must be off, needs_input or advisor")
     if (dam := os.environ.get("DEVFLOW_DECISIONS_ACCEPTANCE_MODE", "").strip().lower()) in ("advisory", "veto"):
         cfg["decisions_acceptance_mode"] = dam
     elif str(cfg.get("decisions_acceptance_mode") or "").strip().lower() not in ("advisory", "veto"):
@@ -337,7 +354,7 @@ def resolve_host_ssh(root: Path, roles: dict[str, Any]) -> str:
     ):
         if candidate:
             return candidate
-    return "<user>@<host>"
+    raise ValueError("set host.ssh in site configuration or DEVFLOW_HOST_SSH")
 
 
 def load_repo_config(repo_path: Path | str | None, *, fallback_text: str | None = None) -> dict[str, str]:
@@ -640,9 +657,13 @@ def retire_obsolete_hooks(
 
 
 def repo_deploys(repo_cfg: dict[str, str]) -> bool:
-    """Single source of truth for whether a repo deploys via `deploy.yml` (default True)."""
-    raw = (repo_cfg.get("DEVFLOW_DEPLOY") or "true").strip().lower()
-    return raw not in ("0", "false", "no", "off")
+    """Only an explicit opt-in enables deployment; a typo is not a non-deploying repo."""
+    raw = (repo_cfg.get("DEVFLOW_DEPLOY") or "").strip().lower()
+    if raw in ("", "0", "false", "no", "off"):
+        return False
+    if raw in ("1", "true", "yes", "on"):
+        return True
+    raise ValueError("DEVFLOW_DEPLOY must be true or false")
 
 
 def repo_max_diff_files(repo_cfg: dict[str, str], policy: dict[str, Any]) -> int:
@@ -650,14 +671,6 @@ def repo_max_diff_files(repo_cfg: dict[str, str], policy: dict[str, Any]) -> int
     if raw.isdigit() and int(raw) > 0:
         return int(raw)
     return int(policy.get("max_diff_files") or DEFAULT_POLICY["max_diff_files"])
-
-
-def repo_review_test_cmd(repo_cfg: dict[str, str]) -> str:
-    return (repo_cfg.get("DEVFLOW_REVIEW_TEST_CMD") or "").strip()
-
-
-def repo_deploy_manual_only(repo_cfg: dict[str, str]) -> bool:
-    return (repo_cfg.get("DEVFLOW_DEPLOY_MANUAL_ONLY") or "").strip().lower() in ("1", "true", "yes", "on")
 
 
 def repo_allow_custom_delivery(repo_cfg: dict[str, str]) -> bool:
@@ -704,8 +717,10 @@ def effective_plan_risk_mode(policy: dict[str, Any]) -> str:
     """Resolve `off` | `needs_input` | `advisor` (`auto_plan_advisor=true` implies `advisor`)."""
     if bool(policy.get("auto_plan_advisor", False)):
         return "advisor"
-    mode = str(policy.get("plan_risk_mode") or "off").strip().lower()
-    return mode if mode in VALID_PLAN_RISK_MODES else "off"
+    mode = policy.get("plan_risk_mode", DEFAULT_POLICY["plan_risk_mode"])
+    if not isinstance(mode, str) or mode not in VALID_PLAN_RISK_MODES:
+        raise ValueError("plan_risk_mode must be off, needs_input or advisor")
+    return mode
 
 
 def pipelines_config(policy: dict[str, Any] | None = None) -> dict[str, dict[str, Any]]:
@@ -818,10 +833,5 @@ def ship_contract_rules(policy: dict[str, Any] | None = None) -> dict[str, Any]:
         "excluded_fields": _str_list(src.get("excluded_fields"), DEFAULT_SHIP_CONTRACT_RULES["excluded_fields"]),
         "forbid_merge_clauses": _clause_list(
             src.get("forbid_merge_clauses"), DEFAULT_SHIP_CONTRACT_RULES["forbid_merge_clauses"], include_stage=False
-        ),
-        "forbid_auto_deploy_clauses": _clause_list(
-            src.get("forbid_auto_deploy_clauses"),
-            DEFAULT_SHIP_CONTRACT_RULES["forbid_auto_deploy_clauses"],
-            include_stage=False,
         ),
     }

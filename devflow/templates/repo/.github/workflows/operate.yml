@@ -1,5 +1,5 @@
 name: operate
-# Hermes 代替使用者操作正式服務的畫面：在 Oracle VM self-hosted runner 上用 Playwright 跑 repo 裡
+# 在專案指定的正式環境上執行已審查的操作腳本；同一個 run 必須獲獨立核准。
 # 審查過的操作腳本 .devflow/ui/ops/<op>.spec.ts，截圖與結果存成 artifact `devflow-operate-<run>-<attempt>`。
 # 由 `devflow operate <slug> <op>` dispatch 並下載結果；不要直接 gh workflow run（找不到是哪一個 run）。
 # 只跑 default branch 最新 commit 上的腳本：對正式服務執行的程式都經過 PR review。
@@ -8,6 +8,10 @@ name: operate
 on:
   workflow_dispatch:
     inputs:
+      expected_sha:
+        description: "已確認操作的預設分支完整 SHA"
+        required: true
+        type: string
       op:
         description: "操作名稱：.devflow/ui/ops/<op>.spec.ts"
         type: string
@@ -25,6 +29,8 @@ run-name: operate ${{ inputs.op }} ${{ inputs.request }}
 
 permissions:
   contents: read
+  actions: read
+  deployments: read
 
 # 對正式服務的操作一次一個，不取消進行中的操作。
 concurrency:
@@ -33,19 +39,21 @@ concurrency:
 
 jobs:
   operate:
+    environment: ${{ vars.DEVFLOW_DEPLOY_ENVIRONMENT }}
     runs-on: [self-hosted, devflow]
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
-      - name: default branch tip only
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+      - name: Require an independently approved operation for this revision
         env:
+          TARGET_ENVIRONMENT: ${{ vars.DEVFLOW_DEPLOY_ENVIRONMENT }}
+          EXPECTED_SHA: ${{ inputs.expected_sha }}
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
-        run: |
-          tip=$(git ls-remote origin "refs/heads/$DEFAULT_BRANCH" | cut -f1)
-          if [[ $GITHUB_REF != "refs/heads/$DEFAULT_BRANCH" || $GITHUB_SHA != "$tip" ]]; then
-            echo "::error::devflow: 只執行 $DEFAULT_BRANCH 最新 commit ${tip:0:12} 的操作腳本；這次是 $GITHUB_REF ${GITHUB_SHA:0:12}"
-            exit 1
-          fi
+          GH_TOKEN: ${{ github.token }}
+        run: python3 .devflow/authorize-environment.py
       - name: operate
         env:
           DEVFLOW_OP: ${{ inputs.op }}
@@ -57,5 +65,6 @@ jobs:
         with:
           name: devflow-operate-${{ github.run_id }}-${{ github.run_attempt }}
           path: .devflow/evidence/operate
+          include-hidden-files: true
           retention-days: 7
-          if-no-files-found: ignore
+          if-no-files-found: error

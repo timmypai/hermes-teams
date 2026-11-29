@@ -1,37 +1,43 @@
 id = "deploy_policy_mismatch"
 kind = "cross_file"
 severity = "error"
-message = "DEVFLOW_DEPLOY_MANUAL_ONLY=false 已啟用自動部署，但 AGENTS.md 仍殘留「merge 不部署／僅手動觸發」的過時規則，請同步更新文件"
+message = "DEVFLOW_DEPLOY=true 僅啟用按環境授權、明確觸發的部署；請移除文件中宣稱合併即自動部署的規則"
 
 [[when]]
 path = ".devflow/config.env"
-env_key = "DEVFLOW_DEPLOY_MANUAL_ONLY"
-env_in = ["false", "0", "no", "off"]
+env_key = "DEVFLOW_DEPLOY"
+env_in = ["true", "1", "yes", "on"]
 
 [target]
 include = ["AGENTS.md", "CLAUDE.md"]
 mode = "forbid"
 patterns = [
-  "merge\\s*不能觸發部署",
-  "merge\\s*不觸發部署",
-  "merge\\s*不部署",
-  "部署與控制僅走.{0,20}手動",
+  '(?:合併|merge)(?:之?後)?[ \t]*(?:會[ \t]*)?(?:(?:即|就|自動|觸發)[ \t]*)+(?:標準[ \t]*)?部署',
+  '(?:合併|merge)(?:之?後)?[ \t]*(?:便|就|即|會)?[ \t]*由[ \t]*(?:(?!不|勿|禁止|手動)[^。；;\n]){1,48}?自動[ \t]*部署',
+  '\bmerg(?:e|es|ing)(?:[ \t]+(?:a|the|any|each))?(?:[ \t]+(?:PRs?|pull requests?))?[ \t]+(?:will[ \t]+)?(?:(?:automatically[ \t]+)?(?:triggers?|starts?|runs?)[ \t]+(?:(?:a|the)[ \t]+)?deploy(?:ment)?|automatically[ \t]+deploys?)\b',
+  '(?<!not )(?<!never )\b(?:automatically[ \t]+deploys?|automatic[ \t]+deployments?)[ \t]+(?:on|after|upon)[ \t]+(?:every[ \t]+)?merg(?:e|es|ing)\b',
 ]
 
 [[fixture]]
 expect = "fail"
 [fixture.files]
-".devflow/config.env" = "DEVFLOW_DEPLOY_MANUAL_ONLY=false\n"
-"AGENTS.md" = "merge 不部署，部署與控制僅走本 target 手動 workflow。\n"
+".devflow/config.env" = "DEVFLOW_DEPLOY=true\n"
+"AGENTS.md" = "PR 合併後由 deploy workflow 自動部署。\n"
+
+[[fixture]]
+expect = "fail"
+[fixture.files]
+".devflow/config.env" = "DEVFLOW_DEPLOY=on\n"
+"CLAUDE.md" = "Merging a PR automatically deploys.\n"
 
 [[fixture]]
 expect = "pass"
 [fixture.files]
-".devflow/config.env" = "DEVFLOW_DEPLOY_MANUAL_ONLY=true\n"
-"AGENTS.md" = "merge 不部署，部署與控制僅走本 target 手動 workflow。\n"
+".devflow/config.env" = "DEVFLOW_DEPLOY=true\n"
+"AGENTS.md" = "merge 不觸發部署，須經環境授權後明確觸發。\nThe workflow does not automatically deploy on merge.\n"
 
 [[fixture]]
 expect = "pass"
 [fixture.files]
-".devflow/config.env" = "DEVFLOW_DEPLOY_MANUAL_ONLY=false\n"
+".devflow/config.env" = "DEVFLOW_DEPLOY=false\n"
 "AGENTS.md" = "PR 合併後由 deploy workflow 自動部署。\n"

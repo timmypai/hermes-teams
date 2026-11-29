@@ -510,11 +510,9 @@ def ship_contract_problems(
     body: str | None,
     *,
     epic_body: str | None = None,
-    repo_cfg: dict[str, str] | None = None,
     ship_rules: dict[str, Any] | None = None,
 ) -> list[str]:
-    """Detect self-contradictory anti-merge / anti-auto-deploy directives on `[SHIP]` cards
-    under active `deliver` EPICs."""
+    """Reject directives forbidding the standard merge on `[SHIP]` cards in active `deliver` EPICs."""
     rules = ship_rules if isinstance(ship_rules, dict) else policy_lib.ship_contract_rules()
     target_cards = {str(k).strip().upper() for k in (rules.get("cards") or ()) if str(k).strip()}
     if not kind or kind.strip().upper() not in target_cards:
@@ -538,18 +536,6 @@ def ship_contract_problems(
             f"{sec_label} 違反交付契約（{label}：「{snippet}」）："
             "在 `Mode: deliver`（且未設 `Stop-After: review`）下，`[SHIP]` 通過既有審查與 CI 閘門後必須執行標準 `devflow ship merge`"
         )
-
-    if repo_cfg is not None and policy_lib.repo_deploys(repo_cfg) and not policy_lib.repo_deploy_manual_only(repo_cfg):
-        deploy_rules = _compile_clause_rules(
-            rules.get("forbid_auto_deploy_clauses"), default_label="禁止標準自動部署"
-        )
-        for sec_label, _stage, label, snippet in _scan_clause_rules(
-            body, deploy_rules, excluded_fields=excluded_fields
-        ):
-            findings.append(
-                f"{sec_label} 與 repo 部署宣告衝突（{label}：「{snippet}」）："
-                "本 repo 設為 `DEVFLOW_DEPLOY=true` 且 `DEVFLOW_DEPLOY_MANUAL_ONLY=false`，標準合併即依契約自動部署，不可在 `[SHIP]` 卡禁止觸發部署"
-            )
     return findings
 
 

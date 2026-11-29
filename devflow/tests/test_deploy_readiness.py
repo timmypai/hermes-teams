@@ -18,8 +18,10 @@ from types import SimpleNamespace
 from test_judgment import KIT, REPO, load_devflow
 
 CONFIG = "DEVFLOW_APP=b\nDEVFLOW_PORT=18100\nDEVFLOW_SERVICE=app\nDEVFLOW_DEPLOY=true\n"
-CONTRACT = [".devflow/config.env", ".devflow/test.sh", ".devflow/verify.sh", ".devflow/deploy.sh",
-            ".github/workflows/ci.yml", ".github/workflows/deploy.yml", "deploy/compose.yml", "Dockerfile"]
+CORE = [".devflow/config.env", ".devflow/test.sh", ".devflow/quality.sh", ".devflow/check.sh",
+        ".devflow/verify.sh", ".github/workflows/ci.yml"]
+CONTRACT = CORE + [".devflow/deploy.sh", ".devflow/operate.sh", ".devflow/authorize-environment.py",
+                   ".github/workflows/deploy.yml", ".github/workflows/operate.yml", "deploy/compose.yml", "Dockerfile"]
 
 
 class FakeGitHub:
@@ -103,25 +105,25 @@ class Readiness(Case):
         self.gh.files[".devflow/config.env"] = CONFIG.replace("18100", "18101")
         self.assertEqual(sorted(self.failing()), ["ci-required", "fork-approval", "port", "runner-online"])
 
-    def test_unsupported_plan_exemption_is_read_live_not_from_the_stored_note(self) -> None:
+    def test_missing_required_check_is_never_waived_by_account_plan(self) -> None:
         # repos.json still says "unsupported" from when the repo was private; it is public now.
         state = self.root / "state" / "repos.json"
         repos = json.loads(state.read_text())
         repos["b"]["contract_note"] = self.df.RULES_UNSUPPORTED
         state.write_text(json.dumps(repos))
-        self.gh.required = []
+        self.gh.required = ["devflow-ci"]
         self.assertEqual(list(self.failing()), ["ci-required"])
         self.gh.rulesets_error = "Resource not accessible by integration (HTTP 403)"   # no admin / token scope
         self.assertEqual(list(self.failing()), ["ci-required"])
         self.gh.rulesets_error = "Upgrade to GitHub Pro or make this repository public to enable this feature. (HTTP 403)"
-        self.assertEqual(self.failing(), {})
+        self.assertEqual(list(self.failing()), ["ci-required"])
 
     def test_missing_contract_files_are_listed(self) -> None:
         del self.gh.files["Dockerfile"], self.gh.files[".github/workflows/deploy.yml"]
         self.assertIn("Dockerfile, .github/workflows/deploy.yml", self.failing()["contract-files"])
 
     def test_repo_without_deploy_or_service_needs_no_runner_or_image(self) -> None:
-        self.gh.files = {p: "" for p in CONTRACT[:3] + [".github/workflows/ci.yml"]}
+        self.gh.files = dict.fromkeys(CORE, "")
         self.gh.files[".devflow/config.env"] = "DEVFLOW_PORT=18100\nDEVFLOW_SERVICE=\nDEVFLOW_DEPLOY=false\n"
         self.gh.runners = []
         self.assertEqual([(i["id"], i["ok"]) for i in self.df.deploy_readiness("b")],

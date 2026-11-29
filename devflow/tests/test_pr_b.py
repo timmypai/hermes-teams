@@ -19,6 +19,7 @@ from contextlib import closing, redirect_stdout
 from pathlib import Path
 from types import SimpleNamespace
 
+from local_project import install_project_checks
 from test_judgment import KIT, REPO, Fake, load_devflow
 
 
@@ -35,6 +36,7 @@ def _init_git_repo(repo: Path, files: dict[str, str]) -> None:
         p = repo / rel
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_text(text, encoding="utf-8")
+    install_project_checks(repo, "from app.a import x\n\ndef test_app_value():\n    assert x == 2\n")
     _git(repo, "add", ".")
     _git(repo, "commit", "-q", "-m", "base")
 
@@ -214,7 +216,7 @@ class ReviewRoundBreakerWatermark(unittest.TestCase):
         with self.assertRaises(SystemExit) as cm, redirect_stdout(buf):
             self.df.cmd_preflight(SimpleNamespace(
                 slug="b", task="t_dev1", dir=str(self.repo_dir), base="HEAD~1",
-                pr_title="feat: update a", pr_body="", pr_body_file=None, no_test=True, allow_dirty=False,
+                pr_title="feat: update a", pr_body="", pr_body_file=None, no_test=False,
             ))
         self.assertEqual(cm.exception.code, 1)
         rep = json.loads(buf.getvalue())
@@ -235,7 +237,7 @@ class ReviewRoundBreakerWatermark(unittest.TestCase):
         with redirect_stdout(buf2):
             self.df.cmd_preflight(SimpleNamespace(
                 slug="b", task="t_dev1", dir=str(self.repo_dir), base="HEAD~1",
-                pr_title="feat: update a", pr_body="", pr_body_file=None, no_test=True, allow_dirty=False,
+                pr_title="feat: update a", pr_body="", pr_body_file=None, no_test=False,
             ))
         rep2 = json.loads(buf2.getvalue())
         self.assertTrue(rep2["ok"], rep2)
@@ -323,7 +325,7 @@ class UnifiedDeployAndManualOnly(unittest.TestCase):
 
     def test_repo_deploys_unified_across_policy_standard_cli_and_deploy_sh(self) -> None:
         for val, want in (("false", False), ("FALSE", False), ("0", False), ("no", False), ("NO", False),
-                          ("off", False), ("OFF", False), ("true", True), ("1", True), ("", True)):
+                          ("off", False), ("OFF", False), ("true", True), ("1", True), ("", False)):
             cfg = {"DEVFLOW_DEPLOY": val} if val != "" else {}
             self.assertEqual(self.df.policy_lib.repo_deploys(cfg), want, val)
             req = self.df.standard_lib.required_standard_files(cfg)
@@ -341,24 +343,19 @@ class UnifiedDeployAndManualOnly(unittest.TestCase):
                 (work / ".devflow" / "config.env").write_text(
                     f"DEVFLOW_APP=offprobe\nDEVFLOW_DEPLOY={cfg_line}\n", encoding="utf-8"
                 )
-                bin_dir = work / "bin"
-                bin_dir.mkdir()
-                (bin_dir / "docker").write_text("#!/usr/bin/env bash\necho DOCKER_CALLED >&2; exit 99\n", encoding="utf-8")
-                (bin_dir / "docker").chmod(0o755)
                 proc = subprocess.run(
                     ["bash", ".devflow/deploy.sh"],
                     cwd=work,
-                    env={**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}"},
+                    env={**os.environ, "DOCKER_HOST": f"unix://{work}/no-daemon.sock"},
                     text=True,
                     capture_output=True,
                 )
-                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
-                self.assertIn("skip deploy", proc.stdout)
-                self.assertNotIn("DOCKER_CALLED", proc.stderr)
+                self.assertNotEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                self.assertFalse((work / ".devflow/evidence/deployment.json").exists())
 
-    def test_ship_merge_outputs_deploy_manual_only_flag(self) -> None:
+    def test_ship_merge_reports_deploy_enabled_without_claiming_it_was_deployed(self) -> None:
         (self.repo_dir / ".devflow" / "config.env").write_text(
-            "DEVFLOW_DEPLOY=true\nDEVFLOW_DEPLOY_MANUAL_ONLY=true\n", encoding="utf-8"
+            "DEVFLOW_DEPLOY=true\n", encoding="utf-8"
         )
         f = Fake(self.df)
         for name in ("pr_meta", "run", "pr_reviews"):
@@ -373,11 +370,12 @@ class UnifiedDeployAndManualOnly(unittest.TestCase):
         out = json.loads(buf.getvalue())
         self.assertTrue(out["merged"])
         self.assertTrue(out["deploys"])
-        self.assertTrue(out["deploy_manual_only"])
+        self.assertNotIn("deploy_manual_only", out)
+        self.assertFalse(out.get("deployed"))
 
     def test_check_acceptance_reports_manual_only_deploy_guidance_when_no_run_exists(self) -> None:
         (self.repo_dir / ".devflow" / "config.env").write_text(
-            "DEVFLOW_DEPLOY=true\nDEVFLOW_DEPLOY_MANUAL_ONLY=true\n", encoding="utf-8"
+            "DEVFLOW_DEPLOY=true\n", encoding="utf-8"
         )
         epic_body = (
             "## 目標\ng\n## 驗收\n"
@@ -402,11 +400,12 @@ class UnifiedDeployAndManualOnly(unittest.TestCase):
         )
         self.df.workflow_runs = lambda *a, **kw: []
         self.df.branch_file = lambda repo, ref, path: (
-            "DEVFLOW_DEPLOY=true\nDEVFLOW_DEPLOY_MANUAL_ONLY=true\n" if path == ".devflow/config.env" else None
+            "DEVFLOW_DEPLOY=true\n" if path == ".devflow/config.env" else None
         )
         rep = self.df.check_acceptance("b", "t_ep1", [7], review=False, evidence=[], tmp=self.root / "tmp")
         reasons = rep["criteria"][0]["reasons"]
-        self.assertTrue(any("DEVFLOW_DEPLOY_MANUAL_ONLY=true" in r and "gh workflow run deploy.yml" in r for r in reasons), reasons)
+        self.assertTrue(any("deploy.yml" in r and "部署授權" in r for r in reasons), reasons)
+        self.assertIsNone(rep["deploy_sha"])
 
 
 class TickKeyAndPreflightLocalScenarios(unittest.TestCase):
@@ -474,19 +473,20 @@ class TickKeyAndPreflightLocalScenarios(unittest.TestCase):
             self.df.cmd_preflight(SimpleNamespace(
                 slug="b", task="t_dev1", dir=str(self.worktree_dir), base="HEAD~1",
                 pr_title="feat: add S2", pr_body="Covers: t_ep1/AC-1.S2", pr_body_file=None,
-                no_test=True, allow_dirty=False,
+                no_test=False,
             ))
         rep = json.loads(buf.getvalue())
         self.assertTrue(rep["ok"], rep)
 
         # Malformed local scenarios.json must fail closed
         (self.worktree_dir / ".devflow" / "scenarios.json").write_text("{broken json", encoding="utf-8")
+        _git(self.worktree_dir, "commit", "-qam", "chore: malformed manifest")
         buf_bad = io.StringIO()
         with self.assertRaises(SystemExit) as cm, redirect_stdout(buf_bad):
             self.df.cmd_preflight(SimpleNamespace(
                 slug="b", task="t_dev1", dir=str(self.worktree_dir), base="HEAD~1",
                 pr_title="feat: add S2", pr_body="Covers: t_ep1/AC-1.S2", pr_body_file=None,
-                no_test=True, allow_dirty=True,
+                no_test=False,
             ))
         self.assertEqual(cm.exception.code, 1)
         rep_bad = json.loads(buf_bad.getvalue())

@@ -142,14 +142,19 @@ class RepoAgentsConflictScan(unittest.TestCase):
         d = Path(tempfile.mkdtemp(prefix="devflow-agents-xfile-"))
         self.addCleanup(shutil.rmtree, d, ignore_errors=True)
         (d / ".devflow").mkdir()
-        (d / ".devflow" / "config.env").write_text("DEVFLOW_DEPLOY_MANUAL_ONLY=false\n", encoding="utf-8")
-        (d / "AGENTS.md").write_text("# Policy\n\nmerge 不能觸發部署；merge 不部署。\n", encoding="utf-8")
+        cfg = d / ".devflow" / "config.env"
+        guide = d / "AGENTS.md"
+        cfg.write_text("DEVFLOW_DEPLOY=true\n", encoding="utf-8")
+        guide.write_text("# Policy\n\nPR 合併後由 deploy workflow 自動部署。\n", encoding="utf-8")
         ids = {w["id"] for w in prompt_audit.scan_repo_agents_conflicts(d)}
         self.assertIn("deploy_policy_mismatch", ids)
 
-        (d / ".devflow" / "config.env").write_text("DEVFLOW_DEPLOY_MANUAL_ONLY=true\n", encoding="utf-8")
-        ids_manual = {w["id"] for w in prompt_audit.scan_repo_agents_conflicts(d)}
-        self.assertNotIn("deploy_policy_mismatch", ids_manual)
+        cfg.write_text("DEVFLOW_DEPLOY=false\n", encoding="utf-8")
+        self.assertNotIn("deploy_policy_mismatch", {w["id"] for w in prompt_audit.scan_repo_agents_conflicts(d)})
+
+        cfg.write_text("DEVFLOW_DEPLOY=true\n", encoding="utf-8")
+        guide.write_text("# Policy\n\nmerge 不觸發部署，須經環境授權後明確觸發。\n", encoding="utf-8")
+        self.assertNotIn("deploy_policy_mismatch", {w["id"] for w in prompt_audit.scan_repo_agents_conflicts(d)})
 
 
 if __name__ == "__main__":

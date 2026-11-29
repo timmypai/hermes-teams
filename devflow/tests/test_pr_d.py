@@ -16,6 +16,7 @@ from contextlib import closing, redirect_stderr, redirect_stdout
 from pathlib import Path
 from types import SimpleNamespace
 
+from local_project import install_project_checks
 from test_judgment import KIT, REPO, JudgmentCase, load_devflow
 
 
@@ -169,11 +170,11 @@ class StructuralScope(unittest.TestCase):
         self.assertFalse(rep["ok"])
         self.assertTrue(any("Out-of-Scope" in f and "app/auth/login.py" in f for f in rep["findings"]), rep["findings"])
         clean = self._preflight("DEVFLOW_DEPLOY=false\n", None, {"app/a.py": "x = 2\n", "app/auth/login.py": "ok = 2\n"})
-        self.assertTrue(clean["ok"], clean["findings"])
+        self.assertEqual(clean["checks"]["scope"], "ok", clean)
 
     def test_preflight_uses_default_test_paths_unless_repo_disables_them(self) -> None:
         change = {"app/a.py": "x = 2\n", "tests/test_a.py": "def test(): pass\n"}
-        self.assertTrue(self._preflight("DEVFLOW_DEPLOY=false\n", None, change)["ok"])
+        self.assertEqual(self._preflight("DEVFLOW_DEPLOY=false\n", None, change)["checks"]["scope"], "ok")
         off = self._preflight("DEVFLOW_DEPLOY=false\nDEVFLOW_TEST_PATHS=none\n", None, change)
         self.assertFalse(off["ok"])
         self.assertTrue(any("tests/test_a.py" in f for f in off["findings"]), off["findings"])
@@ -391,7 +392,7 @@ class PrSubmit(unittest.TestCase):
                 self.pr = {
                     "url": f"https://github.com/{REPO}/pull/5",
                     "number": 5,
-                    "headRefOid": "a" * 40,
+                    "headRefOid": self.head_sha,
                     "state": "OPEN",
                     "title": _flag(cmd, "--title") or "",
                     "body": _flag(cmd, "--body") or "",
@@ -424,11 +425,15 @@ class PrSubmit(unittest.TestCase):
 
     def make(self, change: dict[str, str]) -> None:
         sc = {"t_ep1/AC-1.S1": {"description": "d", "given": "g", "when": "w", "then": "t"}}
+        (self.repo / ".devflow").mkdir()
+        (self.repo / ".devflow" / "config.env").write_text("DEVFLOW_DEPLOY=false\n", encoding="utf-8")
+        install_project_checks(self.repo, "from app.a import x\n\ndef test_app_value():\n    assert x == 2\n")
         _init_repo(
             self.repo,
-            {".devflow/config.env": "DEVFLOW_DEPLOY=false\n", ".devflow/scenarios.json": json.dumps(sc), "app/a.py": "x = 1\n"},
+            {".devflow/scenarios.json": json.dumps(sc), "app/a.py": "x = 1\n"},
             change,
         )
+        self.head_sha = subprocess.check_output(["git", "-C", str(self.repo), "rev-parse", "HEAD"], text=True).strip()
 
     def test_out_of_scope_change_stops_at_preflight_and_never_pushes(self) -> None:
         self.make({"docs/readme.md": "hi\n"})
@@ -439,31 +444,31 @@ class PrSubmit(unittest.TestCase):
 
     def test_dry_run_stops_after_a_green_preflight(self) -> None:
         self.make({"app/a.py": "x = 2\n"})
-        code, out = self.submit(dry_run=True)
+        code, out = self.submit(dry_run=True, no_test=False)
         self.assertEqual((code, out["ok"], out["dry_run"]), (0, True, True))
         self.assertEqual(self._mutating_calls(), [])
 
     def test_green_preflight_pushes_opens_the_pr_and_binds_the_card(self) -> None:
         self.make({"app/a.py": "x = 2\n"})
-        code, out = self.submit()
+        code, out = self.submit(no_test=False)
         self.assertEqual(code, 0, out)
         self.assertEqual((out["stage"], out["created"], out["updated_metadata"], out["pr_number"], out["head_sha"]),
-                         ("submitted", True, False, 5, "a" * 40))
+                         ("submitted", True, False, 5, self.head_sha))
         push_idx = next(i for i, c in enumerate(self.calls) if c[:2] == ["git", "-C"])
         self.assertIn("push", self.calls[push_idx])
         create = next(c for c in self.calls if c[:3] == ["gh", "pr", "create"])
         self.assertIn("Kanban: t_dev1", create[create.index("--body") + 1])
         self.calls.clear()
-        code, out = self.submit()  # PR already exists with same metadata: push again, no create/edit
+        code, out = self.submit(no_test=False)  # same metadata: push again, no create/edit
         self.assertEqual((code, out["created"], out["updated_metadata"]), (0, False, False))
         self.assertFalse(any(c[:3] in (["gh", "pr", "create"], ["gh", "pr", "edit"]) for c in self.calls))
 
     def test_repeated_submit_updates_pr_metadata_with_gh_pr_edit_and_verifies(self) -> None:
         self.make({"app/a.py": "x = 2\n"})
-        code, _ = self.submit()
+        code, _ = self.submit(no_test=False)
         self.assertEqual(code, 0)
         self.calls.clear()
-        code, out = self.submit(pr_title="fix: 修 x", pr_body="修好 x\nLesson: L-0001\nCovers: t_ep1/AC-1.S1")
+        code, out = self.submit(no_test=False, pr_title="fix: 修 x", pr_body="修好 x\nLesson: L-0001\nCovers: t_ep1/AC-1.S1")
         self.assertEqual(code, 0, out)
         self.assertEqual((out["created"], out["updated_metadata"]), (False, True))
         edits = [c for c in self.calls if c[:3] == ["gh", "pr", "edit"]]
@@ -548,7 +553,7 @@ class PrSubmit(unittest.TestCase):
         with redirect_stdout(buf):
             self.df.cmd_preflight(SimpleNamespace(
                 slug="b", task=None, dir=str(self.repo), base="HEAD~1",
-                pr_title="feat: ok", pr_body="ok", pr_body_file=None, no_test=True, allow_dirty=False,
+                pr_title="feat: ok", pr_body="ok", pr_body_file=None, no_test=False, allow_dirty=False,
             ))
         rep = json.loads(buf.getvalue())
         self.assertTrue(rep["ok"], rep)

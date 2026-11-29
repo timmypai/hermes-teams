@@ -4,18 +4,34 @@ on:
     # edited: PR 說明的 Lesson:／No-lesson:／Covers:／Already-met:／Base-unverifiable: 改了要重新判定
     types: [opened, synchronize, reopened, edited]
   push:
-    branches-ignore: [main, master]
+    branches: ['**']
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 concurrency:
-  group: ci-${{ github.ref }}
+  group: ci-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
+  quality:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - name: project lint
+        run: bash .devflow/quality.sh
+
   test:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
       - name: test
         run: bash .devflow/test.sh
       - name: docker build
@@ -30,6 +46,8 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
@@ -57,6 +75,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
       - name: up
         run: bash .devflow/up.sh
       # up 失敗也跑：health 失敗要記進報告（gate 仍會失敗）。
@@ -69,7 +88,8 @@ jobs:
         with:
           name: devflow-evidence-${{ env.DEVFLOW_KIND }}-${{ env.DEVFLOW_HEAD_SHA }}-${{ github.run_attempt }}
           path: .devflow/evidence
-          if-no-files-found: ignore
+          if-no-files-found: error
+          include-hidden-files: true
       # 失敗時採證（容器狀態、退出原因、log；已遮罩），與驗收證據分開存、只留 7 天。
       - name: diagnostics
         if: failure()
@@ -100,6 +120,7 @@ jobs:
         with:
           ref: ${{ github.event.pull_request.head.sha }}
           fetch-depth: 0
+          persist-credentials: false
       - name: verify on base
         run: bash .devflow/verify-base.sh "$BASE_SHA"
       - name: evidence
@@ -108,7 +129,9 @@ jobs:
         with:
           name: devflow-evidence-base-${{ github.event.pull_request.head.sha }}-${{ github.run_attempt }}
           path: .devflow/evidence-base
+          # Without Covers there is deliberately no base proof. With Covers the classifier checks the report.
           if-no-files-found: ignore
+          include-hidden-files: true
       - name: upload diagnostics
         if: failure()
         uses: actions/upload-artifact@v4
@@ -123,8 +146,16 @@ jobs:
   # ub-mode metrics run in quality.yml: a separate workflow, never part of this check.
   devflow-ci:
     if: always()
-    needs: [test, check, verify, verify-base]
+    needs: [quality, test, check, verify, verify-base]
     runs-on: ubuntu-latest
     steps:
       - name: all jobs passed
-        run: test "${{ contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled') }}" = false
+        env:
+          PASSED: >-
+            ${{ needs.quality.result == 'success' &&
+                needs.test.result == 'success' &&
+                needs.check.result == 'success' &&
+                needs.verify.result == 'success' &&
+                ((github.event_name == 'pull_request' && needs.verify-base.result == 'success') ||
+                 (github.event_name != 'pull_request' && needs.verify-base.result == 'skipped')) }}
+        run: test "$PASSED" = true

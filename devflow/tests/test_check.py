@@ -151,8 +151,7 @@ def lesson(lid: str, kind: str, ref: str) -> str:
         .replace('ref = "no-sleep-fix"', f'ref = "{ref}"')
 
 
-# Stand-in for a stack's test runner honouring the .devflow/test.sh contract used by the lesson gate:
-# DEVFLOW_TEST_ONLY limits the run to one file, DEVFLOW_JUNIT receives per-test results.
+# Real stdlib unittest runner with a JUnit reporter and optional single-file selection.
 JUNIT_RUNNER = """\
 import os, sys, unittest
 from xml.etree.ElementTree import Element, SubElement, ElementTree
@@ -312,13 +311,93 @@ class PrGate(PrRepo):
         self.assertEqual(code, 0, out)
 
 
+class TemplateNativeTests(RepoCase):
+    def setUp(self) -> None:
+        super().setUp()
+        for script in ("test.sh", "quality.sh"):
+            shutil.copy(TEMPLATE / script, self.dir / ".devflow" / script)
+
+    def run_script(self, script: str, **env: str) -> subprocess.CompletedProcess:
+        return subprocess.run(["bash", f".devflow/{script}"], cwd=self.dir, capture_output=True,
+                              text=True, env={**os.environ, **env})
+
+    def test_both_commands_must_be_declared_in_the_repo(self) -> None:
+        self.write(".devflow/config.env", "DEVFLOW_LINT_CMD='  '\n")
+        for script, key in (("test.sh", "DEVFLOW_TEST_CMD"), ("quality.sh", "DEVFLOW_LINT_CMD")):
+            with self.subTest(script=script):
+                p = self.run_script(script, **{key: "git status"})
+                self.assertNotEqual(p.returncode, 0)
+                self.assertIn(key, p.stderr)
+
+    def test_native_linter_result_is_required(self) -> None:
+        self.write(".devflow/config.env", "DEVFLOW_LINT_CMD='bash -n tool.sh'\n")
+        self.write("tool.sh", 'printf "%s\\n" "$1"\n')
+        self.assertEqual(self.run_script("quality.sh").returncode, 0)
+        self.write("tool.sh", 'if then\n')
+        p = self.run_script("quality.sh")
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn("tool.sh", p.stderr)
+
+    def test_a_successful_process_with_no_tests_or_only_skips_is_not_evidence(self) -> None:
+        self.write(".devflow/config.env", "DEVFLOW_TEST_CMD='python3 junit_run.py'\n")
+        self.write("junit_run.py", JUNIT_RUNNER)
+        self.write("tests/__init__.py", "")
+        p = self.run_script("test.sh")
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn("not run", p.stdout)
+        self.write("tests/test_calc.py", """\
+            import unittest
+            class Math(unittest.TestCase):
+                @unittest.skip("deliberately not executed")
+                def test_add(self):
+                    self.assertEqual(2 + 2, 4)
+        """)
+        p = self.run_script("test.sh")
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn("skipped x1", p.stdout)
+
+    def test_suite_error_cannot_be_hidden_by_passing_testcases(self) -> None:
+        self.write(".devflow/config.env", "DEVFLOW_TEST_CMD='python3 junit_run.py'\n")
+        self.write("junit_run.py", JUNIT_RUNNER)
+        self.write("tests/__init__.py", "")
+        self.write("app/__init__.py", "")
+        self.write("app/calc.py", "def add(a, b):\n    return a + b\n")
+        self.write("tests/test_calc.py", ADD_TEST)
+        report = self.dir / "tests.xml"
+        p = self.run_script("test.sh", DEVFLOW_JUNIT=str(report))
+        self.assertEqual(p.returncode, 0, p.stderr + p.stdout)
+        self.assertIn("passed x1", p.stdout)
+        # A truncated/inconsistent report is not usable even if it retains a passing testcase.
+        report.write_text(report.read_text().replace("<testsuite>", '<testsuite errors="1">'))
+        code, out = self.check("--test-report", str(report))
+        self.assertNotEqual(code, 0)
+        self.assertIn("inconsistent with testcase results", out)
+
+    def test_passing_native_command_without_new_junit_is_blocked(self) -> None:
+        self.write(".devflow/config.env", "DEVFLOW_TEST_CMD='python3 -m unittest discover'\n")
+        self.write("tests/__init__.py", "")
+        self.write("app/__init__.py", "")
+        self.write("app/calc.py", "def add(a, b):\n    return a + b\n")
+        self.write("tests/test_calc.py", ADD_TEST)
+        report = self.dir / "previous.xml"
+        p = self.run_script("test.sh", DEVFLOW_JUNIT=str(report))
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn("unreadable JUnit", p.stdout)
+        self.write("previous.xml", "do not replace stale evidence")
+        p = self.run_script("test.sh", DEVFLOW_JUNIT=str(report))
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn("fresh path", p.stderr)
+        self.assertEqual(report.read_text(), "do not replace stale evidence")
+
+
 class TemplatePytest(PrRepo):
-    """The template .devflow/test.sh (pytest branch) with real pytest JUnit output. Needs network for pip."""
+    """A repo declares its installed pytest runner. No stack detection or network setup."""
 
     def setUp(self) -> None:
         super().setUp()
-        self.write("requirements.txt", "")
-        self.write(".gitignore", ".venv-test/\n")
+        self.write(".devflow/config.env", """\
+            DEVFLOW_TEST_CMD='python3 -m pytest -q --junitxml="$DEVFLOW_JUNIT" "${DEVFLOW_TEST_ONLY:-tests}"'
+        """)
         self.start((TEMPLATE / "test.sh").read_text())
 
     def test_assertion_failure_on_base_proves(self) -> None:

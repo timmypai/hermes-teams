@@ -9,7 +9,6 @@ import * as path from 'node:path';
 // phase 失敗：記下錯誤、後面的 phase 記 not-run，再把錯誤丟回去讓 Playwright 判這個 test 失敗。
 // kind 'ui' 拿到 { page, request }，Then 之後（不論成敗）存整頁截圖 /evidence/shots/<id 的 / 換成 __>.png；
 // kind 'api' 只拿到 { request }（不開瀏覽器）。id 格式錯或缺 phase = 定義時就丟錯（收集失敗，整輪紅燈）。
-// smoke: true 只給唯讀情境（不 seed、不寫入）：部署後會對正式服務跑。
 
 const ID_RE = /^(t_[0-9A-Za-z]+)\/(AC-\d+)\.(S\d+)$/;
 const EVENTS = process.env.DEVFLOW_EVENTS || '/evidence/scenario-events.jsonl';
@@ -24,7 +23,6 @@ export type Step<K extends Kind> = (f: Fixtures<K>) => Promise<void>;
 
 export interface Scenario<K extends Kind> {
   kind: K;
-  smoke?: boolean;
   given: { title: string; act?: Step<K>; check: Step<K> };
   when: { title: string; act: Step<K> };
   then: { title: string; check: Step<K> };
@@ -33,8 +31,8 @@ export interface Scenario<K extends Kind> {
 type Phase = 'given' | 'when' | 'then';
 type Status = 'passed' | 'failed' | 'not-run';
 
-function record(id: string, smoke: boolean, phase: Phase, title: string, status: Status, error = ''): void {
-  const line = { id, runner: 'playwright', smoke, phase, title, status, error: error.slice(0, MAX_ERROR) };
+function record(id: string, phase: Phase, title: string, status: Status, error = ''): void {
+  const line = { id, runner: 'playwright', phase, title, status, error: error.slice(0, MAX_ERROR) };
   fs.mkdirSync(path.dirname(EVENTS), { recursive: true });
   fs.appendFileSync(EVENTS, JSON.stringify(line) + '\n');
 }
@@ -72,8 +70,7 @@ export function scenario<K extends Kind>(id: string, description: string, spec: 
   if (typeof spec.when.act !== 'function') throw invalid(id, 'when.act is required');
   if (typeof spec.then.check !== 'function') throw invalid(id, 'then.check is required');
 
-  const smoke = spec.smoke === true;
-  const title = `${id} ${description}${smoke ? ' @smoke' : ''}`;
+  const title = `${id} ${description}`;
   const phases: [Phase, string, Step<K>][] = [
     ['given', spec.given.title, async (f) => {
       if (spec.given.act) await spec.given.act(f);
@@ -90,14 +87,14 @@ export function scenario<K extends Kind>(id: string, description: string, spec: 
     try {
       for (const [phase, text, fn] of phases) {
         if (failed) {
-          record(id, smoke, phase, text, 'not-run');
+          record(id, phase, text, 'not-run');
           continue;
         }
         try {
           await test.step(`${label[phase]} ${text}`, () => fn(f));
-          record(id, smoke, phase, text, 'passed');
+          record(id, phase, text, 'passed');
         } catch (e) {
-          record(id, smoke, phase, text, 'failed', message(e));
+          record(id, phase, text, 'failed', message(e));
           failed = true;
           failure = e;
         }

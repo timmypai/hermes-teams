@@ -23,6 +23,21 @@ REPO = "o/r"
 
 def load_devflow(root: Path):
     os.environ["DEVFLOW_ROOT"] = str(root)
+    # Isolate every role in an empty temp directory; no test reads site credentials or config.
+    config_file = root / "config.json"
+    config = json.loads(config_file.read_text()) if config_file.exists() else {}
+    gh = config.setdefault("gh", {})
+    for role in ("builder", "reviewer", "judgment"):
+        path = root / "identities" / role
+        path.mkdir(parents=True, exist_ok=True)
+        gh.setdefault(role, str(path))
+    config.setdefault("advisor", {"model": "test-model", "provider": "test-provider"})
+    config.setdefault("operator", {"uid": os.geteuid()})
+    if not (root / "templates").exists():
+        shutil.copytree(KIT / "templates", root / "templates")
+    config_file.write_text(json.dumps(config))
+    if "DEVFLOW_CONFIG" in os.environ:
+        raise RuntimeError("Run the kit tests without a site DEVFLOW_CONFIG")
     loader = importlib.machinery.SourceFileLoader("devflow_cli", str(KIT / "bin" / "devflow"))
     spec = importlib.util.spec_from_loader("devflow_cli", loader)
     mod = importlib.util.module_from_spec(spec)
@@ -35,6 +50,7 @@ class Fake:
 
     def __init__(self, df):
         self.df = df
+        self.native_run = df.run
         self.pr = {"number": 7, "url": f"https://github.com/{REPO}/pull/7", "title": "feat: x", "body": "Adds x.",
                    "headRefOid": "a" * 40, "state": "OPEN", "mergeCommit": None}
         self.files = [{"filename": "app.py", "status": "modified", "patch": "-a\n+b"}]
@@ -50,6 +66,8 @@ class Fake:
         self.resumed: list[str] = []
         # The reviewer bot ("rev") approved the current head.
         self.reviews: list[dict] = [self.review("APPROVED")]
+        self.ci_heads = {self.pr["headRefOid"]}
+        self.ci_jobs = ("quality", "test", "check", "verify", "verify-base", "devflow-ci")
 
     def review(self, state: str, commit: str | None = None, user: str = "rev", at: str = "2026-11-01T00:00:00Z") -> dict:
         return {"user": user, "state": state, "commit_id": commit or self.pr["headRefOid"], "submitted_at": at}
@@ -73,7 +91,23 @@ class Fake:
 
     def run(self, cmd, gh=None, check=True, cwd=None, input=None):
         out, rc = "", 0
-        if cmd[:3] == ["gh", "api", "-X"] and "/statuses/" in cmd[4]:
+        if cmd[:3] == ["gh", "api", "user"]:
+            out = {"reviewer": "rev", "builder": "bob", "judgment": "judge"}[gh]
+        elif cmd[:2] == ["gh", "api"] and cmd[2].startswith(f"repos/{REPO}/actions/workflows/ci.yml/runs?"):
+            out = json.dumps({"workflow_runs": [
+                {"id": i, "run_number": i, "run_attempt": 1, "event": "pull_request", "path": ".github/workflows/ci.yml",
+                 "pull_requests": [{"number": self.pr["number"]}],
+                 "head_sha": head, "status": "completed", "conclusion": "success"}
+                for i, head in enumerate(sorted(self.ci_heads), 1)
+            ]})
+        elif cmd[:2] == ["gh", "api"] and cmd[2].endswith("/attempts/1/jobs?per_page=100"):
+            out = json.dumps({"total_count": len(self.ci_jobs), "jobs": [
+                {"id": i, "name": name, "status": "completed", "conclusion": "success", "run_attempt": 1}
+                for i, name in enumerate(self.ci_jobs, 1)
+            ]})
+        elif cmd[:2] == [self.df.HERMES_PY, "-c"] and cmd[0] == os.environ.get("DEVFLOW_TEST_HERMES_PY"):
+            return self.native_run(cmd, check=check, cwd=cwd, input=input)
+        elif cmd[:3] == ["gh", "api", "-X"] and "/statuses/" in cmd[4]:
             self.statuses.append(next(x for x in cmd if x.startswith("state=")).split("=", 1)[1])
         elif cmd[:3] == ["gh", "pr", "merge"]:
             self.merges.append(cmd)
@@ -109,7 +143,8 @@ class JudgmentCase(unittest.TestCase):
         (self.root / "state").mkdir()
         shutil.copy(KIT / "roles.json", self.root / "roles.json")
         (self.root / "state" / "repos.json").write_text(json.dumps(
-            {"b": {"slug": "b", "repo": REPO, "path": "/x", "port": 1, "default_branch": "main"}}))
+            {"b": {"slug": "b", "repo": REPO, "path": str(self.root / "repo"), "port": 1,
+                   "default_branch": "main", "contract": True}}))
         self.df = load_devflow(self.root)
         self.f = Fake(self.df)
         for name in ("pr_meta", "decide", "run", "kanban", "resume", "pr_reviews"):
@@ -193,11 +228,12 @@ class Judge(JudgmentCase):
         self.assertEqual(self.f.decide_calls, 2)
         self.assertIsNone(rec["advisor"])
 
-    def test_unanswered_question_goes_to_the_advisor(self) -> None:
+    def test_unanswered_question_cannot_be_cached_or_replaced_by_an_advisor(self) -> None:
         self.df.decide = lambda content, qs: {}
-        rec = self.df.judgment("b", REPO, 7)
-        self.assertIn("unlabeled_fix", rec["unjudged"])
-        self.assertTrue(any("請 advisor 代為回答 unlabeled_fix" in f for f in rec["findings"]))
+        with self.assertRaises(self.df.DecisionsError):
+            self.df.judgment("b", REPO, 7)
+        self.assertNotIn(f"{REPO}#7", self.df.load_judgments())
+        self.assertEqual(self.f.cards, {})
 
     def test_write_for_a_replaced_fingerprint_is_dropped(self) -> None:
         old = self.df.judgment("b", REPO, 7)["fingerprint"]
@@ -218,17 +254,19 @@ class Judge(JudgmentCase):
 
 
 class ShipMerge(JudgmentCase):
-    def test_api_failure_waits_for_the_advisor_without_merging(self) -> None:
+    def test_api_failure_blocks_merge_even_with_an_old_advisor_verdict(self) -> None:
+        old = self.df.judgment("b", REPO, 7)
+        self.df.update_judgment(f"{REPO}#7", fp=old["fingerprint"], advisor="t_adv",
+                                unjudged="Decisions unavailable", findings=["unjudged"])
+        self.adv("done", "ok")
         self.f.decide_error = "HTTP 500"
-        code, out = self.ship()
-        self.assertEqual((code, json.loads(out)["wait"]), (3, "retry"))
-        self.assertEqual((self.f.statuses, self.f.merges), (["pending"], []))
-        self.df.tick_prs("b", REPO, [])  # the tick opens the [ADV] that answers in place of Decisions
-        adv = self.record()["advisor"]
-        self.assertIn("HTTP 500", self.f.cards[adv]["body"])
-        self.f.cards[adv].update(status="done", verdict="ok")
-        self.assertEqual(self.ship()[0], 0)
-        self.assertEqual(len(self.f.merges), 1)
+        self.assertEqual(self.ship()[0], 1)
+        self.assertNotIn("success", self.f.statuses)
+        self.assertEqual(self.f.merges, [])
+        self.df.tick_prs("b", REPO, [])
+        self.assertFalse(any(c.get("title", "").startswith("[ADV]") for c in self.f.cards.values()))
+        self.assertEqual(self.ship()[0], 1)
+        self.assertEqual(self.f.merges, [])
 
     def test_clean_pr_posts_status_then_merges_the_judged_head(self) -> None:
         code, out = self.ship()
@@ -236,16 +274,20 @@ class ShipMerge(JudgmentCase):
         self.assertEqual(self.f.statuses, ["success"])
         self.assertIn("a" * 40, self.f.merges[0][self.f.merges[0].index("--match-head-commit") + 1])
 
-    def test_merge_turns_on_the_contract_once_and_only_while_it_is_off(self) -> None:
-        protected = []
-        self.df.protect_repo = lambda slug: protected.append(slug) or {"contract": True, "contract_note": ""}
+    def test_missing_ci_contract_or_stale_pr_run_never_merges(self) -> None:
+        self.channel = [{"id": "ci-required", "ok": False, "detail": "devflow-judgment missing"}]
         code, out = self.ship()
-        self.assertEqual((code, json.loads(out)["protect"], protected), (0, {"contract": True, "contract_note": ""}, ["b"]))
-        state = json.loads((self.root / "state" / "repos.json").read_text())
-        state["b"]["contract"] = True
-        (self.root / "state" / "repos.json").write_text(json.dumps(state))
-        self.assertIsNone(json.loads(self.ship()[1])["protect"])   # already merged, contract already on
-        self.assertEqual(protected, ["b"])
+        self.assertEqual(code, 5)
+        self.assertFalse(json.loads(out)["merged"])
+        self.assertEqual(self.f.merges, [])
+        self.channel.clear()
+        self.f.ci_heads = {"b" * 40}
+        self.assertEqual(self.ship()[0], 1)
+        self.assertEqual(self.f.merges, [])
+        self.f.ci_heads = {self.f.pr["headRefOid"]}
+        self.f.ci_jobs = tuple(job for job in self.f.ci_jobs if job != "quality")
+        self.assertEqual(self.ship()[0], 1)
+        self.assertEqual(self.f.merges, [])
 
     def test_down_deploy_channel_stops_before_judging_with_a_question(self) -> None:
         # A contract PR fixes contract-files; only the shared channel (runner, GitHub settings) stops a merge.
@@ -254,7 +296,7 @@ class ShipMerge(JudgmentCase):
         code, out = self.ship()
         res = json.loads(out)
         self.assertEqual((code, [i["id"] for i in res["deploy_channel"]]), (5, ["runner-request"]))
-        self.assertTrue(res["question"].startswith("問題：o/r 的部署通道沒就緒（runner-request）"), res["question"])
+        self.assertIn("交付通道未就緒（runner-request）", res["question"])
         self.assertEqual((self.f.decide_calls, self.f.statuses, self.f.merges), (0, [], []))
         self.channel = self.channel[:1]
         self.assertEqual(self.ship()[0], 0)

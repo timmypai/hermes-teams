@@ -1,6 +1,6 @@
 ---
 name: devflow-chat
-description: "On-demand SSOT for answering blocked Kanban questions in Bot Chat / App Chat, including devflow pending, answer, approve, and approve-plan."
+description: "Route blocked Kanban questions in Bot Chat or App Chat; relay operator approvals, scope changes and pipeline advancement."
 version: 3.0.0
 author: devflow
 metadata:
@@ -13,7 +13,7 @@ metadata:
 只在**非 worker 的對話介面**被卡片阻塞通知喚醒、或使用者回覆卡片問題時載入；背景 worker 不載入。
 
 ## 1. 查待答題目
-執行 `terminal: /opt/data/devflow/bin/devflow pending <你的 profile 名>`（Hermes 主對話可不帶）：
+執行 `terminal: devflow pending <你的 profile 名>`（Hermes 主對話可不帶）：
 - `handled_by` 有值（`[ADJ]` 卡號）：屬流程問題已交 orchestrator，不問使用者，只回「<task> 卡在流程問題，已交 <handled_by> 處理，不用你回答」。
 - `ask_in` 不是目前對話的角色：完整問題已送到 `<ask_in>` 的 Bot Chat，這裡只回三行指向那邊，並說明「在這裡直接回也可以」。
 - `comments_since` 是提問後別人的留言，**不是答案**；列出來問「要當成這題的回答嗎？」，使用者明確確認才交。
@@ -32,16 +32,16 @@ metadata:
 
 ## 3. 收回覆並交回
 對應到卡片與 `block_event`（取自 `devflow pending`）後，依題型處理，再執行：
-`terminal: /opt/data/devflow/bin/devflow answer <board> <task> --event <block_event> --where "<介面>" "<使用者回答>"`
+`terminal: devflow answer <board> <task> --event <block_event> --where "<介面>" "<使用者回答>"`
 （不要用 `devflow resume` 交答案；`answer` 保證一題只收一次。）
 
 - **受保護檔合併核准題**
-  - **只有使用者明確確認核准合併（選 A／同意）時**，從原提問的 `核准請求碼：`（或 `pending_approval.request_id`）取 12 碼，執行 `terminal: devflow approve <board> <pr> --request <12碼核准請求碼>` 記錄核准，再 `devflow answer`。
+  - 把原題的 repo、PR、完整 head 與 `核准請求碼：`（或 `pending_approval.request_id`）原樣轉交。接受核准時，由 operator 親自在受保護 runtime 執行 `devflow approve <board> <pr> --request <原請求碼>`。Bot Chat／worker 絕不執行 `devflow approve`，也不借 operator 身分；聊天同意不算核准。
   - **嚴禁改查 `devflow check pr` 或 `gh pr view` 的最新 head 代填**（PR 已換新 head 時 `approve` 會拒絕，須重新向使用者確認）。
-  - 使用者拒絕或選 B 退回時，**絕不執行 `devflow approve`**，直接以 `devflow answer` 交回拒絕回覆。
+  - 使用者拒絕或選 B 退回時，直接以 `devflow answer` 交回拒絕；只在 operator 確認完成或暫緩時轉述操作結果。
 - **計畫風險定錨題**
-  - **只有使用者明確選擇核准目前計畫（選 B）時**，從 `question` 的 `計畫雜湊：` 取 12 碼，執行 `terminal: devflow approve-plan <board> <epic> --plan-hash <12碼雜湊>`，再 `devflow answer`。
-  - 使用者選 A 調整縮減或拒絕時，**絕不執行 `devflow approve-plan`**，直接 `devflow answer` 交回調整指示。
+  - 把原題的 EPIC 與 `計畫雜湊：` 原樣轉交。接受目前計畫時，由 operator 親自在受保護 runtime 執行 `devflow approve-plan <board> <epic> --plan-hash <原計畫雜湊>`。Bot Chat／worker 絕不執行 `devflow approve-plan`。聊天回覆或 EPIC 的決定紀錄不算核准，也不授權合併或部署。
+  - 使用者選 A 調整、縮減或拒絕時，直接 `devflow answer` 交回調整指示。
 - **範圍擴充核准題**（卡因修改需超出 `Allowed-Scope` 而阻擋）
   - **只有使用者明確同意放行該範圍時**，加上 `--add-scope <glob>`（可重複）一併原子寫入卡片 `Allowed-Scope:` 後才解鎖：`devflow answer <board> <task> --event <block_event> --where "<介面>" --add-scope "<path>" "<使用者回答>"`；若單純補核准範圍也可執行 `devflow scope add <board> <task> --add "<path>"`。遇 `Out-of-Scope`／`## 不能碰` 衝突時指令會拒絕寫入，不可手動繞過。
 - **分段 Pipeline 推進**

@@ -1,21 +1,39 @@
 #!/usr/bin/env bash
-# devflow host setup (idempotent). Run as root on the Oracle VM:
-#   sudo bash setup-host.sh /home/hermes-runtime/<hermes-dir>/data
-# Creates the `devflow` runner user with rootless Docker, installs the runner
+# devflow host setup (idempotent). Run as root on the intended host:
+#   RUNNER_USER=<name> HERMES_RUNTIME_UID=<controller-docker-owner-uid> bash setup-host.sh <host-data-path> <relative-kit-dir>
+# Creates the configured runner user with rootless Docker, installs the runner
 # tarball, the per-repo runner unit template and the request watcher.
 set -euo pipefail
-HERMES_DATA_HOST=${1:?usage: setup-host.sh <host path of Hermes /opt/data>}
-RUNNER_USER=${RUNNER_USER:-devflow}
+[[ $# == 2 && $EUID == 0 ]] || { echo 'usage (as root): setup-host.sh <host-data-path> <relative-kit-path>' >&2; exit 2; }
+HERMES_DATA_HOST=$1
+RUNNER_ROOT_REL=$2
 RUNNER_VERSION=${RUNNER_VERSION:-2.338.2}
 HERE=$(cd "$(dirname "$0")" && pwd)
 LIB=/usr/local/lib/devflow
+. "$HERE/config.sh"
+require_path HERMES_DATA_HOST
+[[ -n $RUNNER_ROOT_REL && $RUNNER_ROOT_REL != /* ]] || config_error 'kit path must be relative to the data directory'
+kit_host=$HERMES_DATA_HOST/$RUNNER_ROOT_REL
+require_path kit_host
+require_user RUNNER_USER
+require_runtime_uid
+[[ $RUNNER_VERSION =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || config_error 'invalid RUNNER_VERSION'
 case "$(uname -m)" in aarch64) ARCH=arm64 ;; x86_64) ARCH=x64 ;; *) echo "unsupported arch" >&2; exit 1 ;; esac
 
 [[ -d "$HERMES_DATA_HOST" ]] || { echo "no such dir: $HERMES_DATA_HOST" >&2; exit 1; }
+data_owner=$(stat -c %u:%g "$HERMES_DATA_HOST")
+[[ ${data_owner%:*} != 0 ]] || config_error 'data directory must be owned by a non-root account'
+check_runner_uid() {
+  [[ $1 != 0 && $1 != "${data_owner%:*}" && $1 != "$HERMES_RUNTIME_UID" ]] ||
+    config_error 'runner must be separate from root, the data owner and the controller Docker owner'
+}
+if id "$RUNNER_USER" >/dev/null 2>&1; then
+  uid=$(id -u "$RUNNER_USER")
+  check_runner_uid "$uid"
+fi
 install -d -m 755 "$LIB" /etc/devflow
 
-# Repo deploy scripts build with `docker buildx build` (BuildKit, --build-context); without the plugin
-# docker exits 125 "unknown command" (teams-transcription image_build, 2026-11-18).
+# Repo deployment uses BuildKit.
 dpkg -s docker-buildx-plugin >/dev/null 2>&1 || DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends docker-buildx-plugin
 
 # 1. runner user + rootless Docker
@@ -26,6 +44,7 @@ if ! grep -q "^$RUNNER_USER:" /etc/subuid; then
 fi
 loginctl enable-linger "$RUNNER_USER"
 uid=$(id -u "$RUNNER_USER")
+check_runner_uid "$uid"
 home=$(getent passwd "$RUNNER_USER" | cut -d: -f6)
 for _ in $(seq 30); do [[ -S /run/user/$uid/bus ]] && break; sleep 1; done
 as_user() { (cd / && sudo -u "$RUNNER_USER" -H env XDG_RUNTIME_DIR="/run/user/$uid" \
@@ -53,17 +72,18 @@ fi
 cat >/etc/devflow/host.env <<EOF
 HERMES_DATA_HOST=$HERMES_DATA_HOST
 RUNNER_USER=$RUNNER_USER
+RUNNER_ROOT_REL=$RUNNER_ROOT_REL
 RUNNER_TARBALL=$TAR
 EOF
 install -m 755 "$HERE/runner-host.sh" "$LIB/runner-host.sh"
-data_owner=$(stat -c %u:%g "$HERMES_DATA_HOST")
-for d in devflow devflow/runner devflow/runner/requests devflow/runner/status; do
-  [[ -d "$HERMES_DATA_HOST/$d" ]] || install -d -m 755 -o "${data_owner%:*}" -g "${data_owner#*:}" "$HERMES_DATA_HOST/$d"
-done
+install -m 644 "$HERE/config.sh" "$LIB/config.sh"
+# The container owns everything below the data directory, including any symlink it plants there.
+(cd "$HERMES_DATA_HOST" && setpriv --reuid="${data_owner%:*}" --regid="${data_owner#*:}" --clear-groups -- \
+  mkdir -p -m 755 -- "$RUNNER_ROOT_REL/runner/requests" "$RUNNER_ROOT_REL/runner/status")
 
 # 4. per-repo runner unit (user systemd of the runner user)
-install -d -o "$RUNNER_USER" -g "$RUNNER_USER" "$home/.config" "$home/.config/systemd" "$home/.config/systemd/user" "$home/runners"
-cat >"$home/.config/systemd/user/devflow-runner@.service" <<'EOF'
+as_user mkdir -p "$home/.config/systemd/user" "$home/runners"
+as_user tee "$home/.config/systemd/user/devflow-runner@.service" >/dev/null <<'EOF'
 [Unit]
 Description=devflow GitHub Actions runner %i
 Requires=docker.service
@@ -83,7 +103,6 @@ RestartSec=10
 [Install]
 WantedBy=default.target
 EOF
-chown "$RUNNER_USER:$RUNNER_USER" "$home/.config/systemd/user/devflow-runner@.service"
 as_user systemctl --user daemon-reload
 
 # 5. watcher (root)
@@ -100,12 +119,12 @@ cat >/etc/systemd/system/devflow-runner-requests.path <<EOF
 Description=devflow: watch runner registration requests
 
 [Path]
-DirectoryNotEmpty=$HERMES_DATA_HOST/devflow/runner/requests
+DirectoryNotEmpty=$kit_host/runner/requests
 
 [Install]
 WantedBy=multi-user.target
 EOF
 systemctl daemon-reload
 systemctl enable --now devflow-runner-requests.path
-systemctl start devflow-runner-requests.service || true
+systemctl start devflow-runner-requests.service
 echo "devflow host setup OK (user=$RUNNER_USER uid=$uid, runner $RUNNER_VERSION)"

@@ -331,7 +331,7 @@ class BinDevflowHandoffIntegration(unittest.TestCase):
     def test_plan_rules_and_check_card_catch_missing_arch_target_files(self) -> None:
         epic_body = (
             "Mode: deliver\n## 目標\ng\n## 不能碰\n- `deploy/**`\n## 驗收\n- AC-1 [lib] x\n"
-            "  - S1 [smoke]\n    - Given a\n    - When b\n    - Then c\n"
+            "  - S1 驗證交接\n    - Given a\n    - When b\n    - Then c\n"
         )
         cards = {
             "t_ep1": {"id": "t_ep1", "title": "[EPIC] e", "status": "todo", "assignee": "orchestrator",
@@ -375,7 +375,7 @@ class BinDevflowHandoffIntegration(unittest.TestCase):
     def test_empty_or_invalid_arch_handoff_never_silently_bypasses_scope_check(self) -> None:
         epic_body = (
             "Mode: deliver\n## 目標\ng\n## 驗收\n- AC-1 [lib] x\n"
-            "  - S1 [smoke]\n    - Given a\n    - When b\n    - Then c\n"
+            "  - S1 驗證交接\n    - Given a\n    - When b\n    - Then c\n"
         )
         base_cards = {
             "t_ep1": {"id": "t_ep1", "title": "[EPIC] e", "status": "todo", "assignee": "orchestrator",
@@ -501,7 +501,7 @@ class BinDevflowHandoffIntegration(unittest.TestCase):
     def test_ancestor_arch_chain_step_handoffs_and_cmd_check_handoff(self) -> None:
         epic_body = (
             "Mode: deliver\n## 目標\ng\n## 驗收\n- AC-1 [lib] x\n"
-            "  - S1 [smoke]\n    - Given a\n    - When b\n    - Then c\n"
+            "  - S1 驗證交接\n    - Given a\n    - When b\n    - Then c\n"
         )
         cards = {
             "t_ep1": {"id": "t_ep1", "title": "[EPIC] e", "status": "todo", "assignee": "orchestrator",

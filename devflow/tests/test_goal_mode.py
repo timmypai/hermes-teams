@@ -1,7 +1,6 @@
 """devflow check plan on [DEV]/[OPS] cards: goal mode, the fixed `## 本卡完成`, and which cards are in a plan.
 
-`kanban show --json` omits goal_mode, so plan_cards reads it from the board's kanban.db; the board
-is a real SQLite file with Hermes' `tasks.goal_mode` and `body` columns and `show` is an in-memory fake.
+Plans are read from a temporary SQLite board; a separate native SDK case checks goal-mode writes.
 """
 from __future__ import annotations
 
@@ -29,7 +28,7 @@ class Plan(unittest.TestCase):
         (root / "state").mkdir()
         self.repo = root / "repo"
         (root / "state" / "repos.json").write_text(json.dumps(
-            {"b": {"repo": "o/r", "path": str(self.repo), "contract": False}}))
+            {"b": {"slug": "b", "repo": "o/r", "path": str(self.repo), "contract": True, "default_branch": "main"}}))
         self.db = root / "data" / "kanban" / "boards" / "b" / "kanban.db"
         self.db.parent.mkdir(parents=True)
         os.environ["DEVFLOW_HERMES_DATA"] = str(root / "data")
@@ -42,23 +41,28 @@ class Plan(unittest.TestCase):
             DEV: ("[DEV] d", f"## 目標\nd\n{self.done}## 驗收\n覆蓋：AC-1\nEPIC: {EPIC}", [], [SHIP], None),
             SHIP: ("[SHIP] s", f"EPIC: {EPIC}", [DEV], [EPIC], None),
         }
-        self.df.kanban = self.show
         self.creators: dict[str, str] = {}   # id -> Hermes created_by
         self.statuses: dict[str, str] = {}   # id -> status (default todo)
 
-    def show(self, board, cmd, tid, *args):
-        title, body, parents, children, path = self.cards[tid]
-        kind = title[1:title.index("]")]
-        return json.dumps({"task": {"id": tid, "title": title, "body": body, "status": self.statuses.get(tid, "todo"),
-                                    "assignee": ASSIGNEE[kind],
-                                    "workspace_kind": WORKSPACE[kind], "workspace_path": path, "completion_contract": None,
-                                    "created_by": self.creators.get(tid, "orchestrator")},
-                           "parents": parents, "children": children, "runs": []})
 
     def board(self, goal: set[str]) -> None:
         with closing(sqlite3.connect(self.db)) as c, c:
-            c.execute("CREATE TABLE tasks (id TEXT PRIMARY KEY, body TEXT, goal_mode INTEGER NOT NULL DEFAULT 0)")
-            c.executemany("INSERT INTO tasks VALUES (?, ?, ?)", [(t, v[1], int(t in goal)) for t, v in self.cards.items()])
+            c.executescript("""
+                CREATE TABLE tasks(id TEXT PRIMARY KEY, title TEXT, body TEXT, status TEXT, assignee TEXT,
+                    workspace_kind TEXT, workspace_path TEXT, completion_contract TEXT, created_by TEXT,
+                    result TEXT, goal_mode INTEGER NOT NULL);
+                CREATE TABLE task_links(parent_id TEXT, child_id TEXT);
+                CREATE TABLE task_events(id INTEGER PRIMARY KEY, task_id TEXT, kind TEXT, payload TEXT, created_at INTEGER);
+            """)
+            links = set()
+            for tid, (title, body, parents, children, path) in self.cards.items():
+                kind = title[1:title.index("]")]
+                c.execute("INSERT INTO tasks VALUES (?,?,?,?,?,?,?,?,?,NULL,?)", (
+                    tid, title, body, self.statuses.get(tid, "todo"), ASSIGNEE[kind], WORKSPACE[kind], path,
+                    "o/r" if kind == "DEV" else None, self.creators.get(tid, "orchestrator"), int(tid in goal)))
+                links.update((parent, tid) for parent in parents)
+                links.update((tid, child) for child in children)
+            c.executemany("INSERT INTO task_links VALUES (?,?)", sorted(links))
 
     def findings(self, about: str) -> list[str]:
         cards = self.df.plan_cards("b", EPIC)
@@ -116,7 +120,10 @@ class Plan(unittest.TestCase):
         self.cards[DEV] = ("[DEV] d", dev, [], [SHIP], None)
         self.board({DEV})
         edits = []
-        self.df.kanban = lambda b, cmd, *a: edits.append(a) if cmd == "edit" else self.show(b, cmd, *a)
+        def record_edit(board, command, *args):
+            self.assertEqual(command, "edit")
+            edits.append(args)
+        self.df.kanban = record_edit
         self.assertEqual(self.df.repair_bodies("b", EPIC, self.df.plan_cards("b", EPIC)), [DEV])
         body = edits[0][2]
         self.assertIn("覆蓋：AC-1, AC-2", body)
@@ -178,8 +185,20 @@ class Plan(unittest.TestCase):
         found = self.findings("張 [ADJ] 處理這張卡")
         self.assertEqual([f.split(":")[0] for f in found], [SHIP])
         self.assertIn("t_adj1, t_adj2, t_adj3", found[0])
-        self.statuses["t_adj3"] = "archived"
+        with closing(sqlite3.connect(self.db)) as c, c:
+            c.execute("UPDATE tasks SET status='archived' WHERE id='t_adj3'")
         self.assertEqual(self.findings("張 [ADJ] 處理這張卡"), [])   # two marks: within the limit
+
+    def test_absent_or_incomplete_board_does_not_invoke_cli(self):
+        self.df.HERMES = str(self.db.parent / "no-kanban-executable")
+        with self.assertRaisesRegex(RuntimeError, "missing native Hermes board"):
+            self.df.plan_cards("b", EPIC)
+        self.assertFalse(self.db.exists())
+        with closing(sqlite3.connect(self.db)) as c, c:
+            c.execute("CREATE TABLE tasks(id TEXT PRIMARY KEY)")
+            c.execute("CREATE TABLE task_links(parent_id TEXT, child_id TEXT)")
+        with self.assertRaisesRegex(RuntimeError, "incomplete Hermes tasks schema"):
+            self.df.plan_cards("b", EPIC)
 
     def test_plan_cards_reads_full_hermes_sqlite_without_calling_kanban_show(self):
         """#1a: real boards load the whole plan in one SQLite read instead of N `kanban show` subprocesses."""
@@ -200,10 +219,8 @@ class Plan(unittest.TestCase):
             c.executemany("INSERT INTO task_links VALUES (?,?)", [
                 (DEV, SHIP), (SHIP, EPIC), ("t_pradv", DEV), ("t_other", DEV),
             ])
-        show_calls = []
-        self.df.kanban = lambda *a: show_calls.append(a) or (_ for _ in ()).throw(AssertionError(f"unexpected kanban call {a}"))
+        self.df.HERMES = str(self.db.parent / "no-kanban-executable")
         cards = self.df.plan_cards("b", EPIC)
-        self.assertEqual(show_calls, [])
         self.assertEqual(sorted(cards), sorted([EPIC, DEV, SHIP]))
         self.assertTrue(cards[DEV]["goal_mode"])
         self.assertEqual(cards[DEV]["parents"], [])       # PR advisor & other-EPIC card excluded
@@ -220,18 +237,20 @@ class Plan(unittest.TestCase):
         found = self.findings("全為 [manual]")
         self.assertEqual([f.split(":")[0] for f in found], [DEV])
         # Covering at least one non-manual AC passes.
-        self.cards[DEV] = ("[DEV] d", f"## 目標\nd\n{self.done}## 驗收\n覆蓋：AC-4, AC-6\nEPIC: {EPIC}", [], [SHIP], None)
+        with closing(sqlite3.connect(self.db)) as c, c:
+            c.execute("UPDATE tasks SET body=replace(body, 'AC-4, AC-5', 'AC-4, AC-6') WHERE id=?", (DEV,))
         self.assertEqual(self.findings("全為 [manual]"), [])
 
     def test_repair_bodies_enables_goal_mode_in_place_for_pending_dev_ops(self):
         """Item 1: tick enables goal_mode in place on pending [DEV]/[OPS] instead of archiving/recreating."""
         self.board(set())  # DEV lacks goal_mode
-        enabled = []
-        self.df.enable_goal_mode = lambda board, tid: enabled.append((board, tid)) or True
+        from test_kanban_writes import native_interpreter
+        self.df.HERMES_PY = native_interpreter()
         cards = self.df.plan_cards("b", EPIC)
         self.assertFalse(cards[DEV]["goal_mode"])
         fixed = self.df.repair_bodies("b", EPIC, cards)
-        self.assertEqual(enabled, [("b", DEV)])
+        with closing(sqlite3.connect(self.db)) as c:
+            self.assertEqual(c.execute("SELECT goal_mode FROM tasks WHERE id=?", (DEV,)).fetchone(), (1,))
         self.assertEqual(fixed, [DEV])
         self.assertTrue(cards[DEV]["goal_mode"])
         self.assertEqual([f for f in self.df.plan_rules("b", EPIC, cards) if "goal_mode" in f], [])
@@ -283,10 +302,10 @@ class Plan(unittest.TestCase):
             cards[EPIC]["body"] = epic_body + bad_section
             self.assertEqual([f.split(":")[0] for f in self.df.plan_rules("b", EPIC, cards) if "事後追加" in f],
                              [SHIP], bad_section)
-        # Positive case: exact `- 核准追加補丁：<SHIP> <PATCH>` under `## 使用者決定` authorizes only that patch card.
+        # Exact text is still mutable card content, not an authorization to exceed the cap.
         cards[EPIC]["body"] = epic_body + f"\n## 使用者決定\n- 核准追加補丁：{SHIP} t_p3\n"
-        self.assertEqual([f for f in self.df.plan_rules("b", EPIC, cards) if "事後追加" in f], [])
-        # A 4th unapproved open post-hoc patch card still fires the cap even though t_p3 was authorized.
+        self.assertEqual([f.split(":")[0] for f in self.df.plan_rules("b", EPIC, cards) if "事後追加" in f], [SHIP])
+        # Adding a fourth open patch card leaves the cap in force.
         cards["t_p4"] = {
             **cards["t_p3"], "id": "t_p4", "title": "[OPS] p4", "status": "ready", "created_at": 1400,
         }
@@ -306,7 +325,8 @@ class Plan(unittest.TestCase):
         found = self.findings("工作卡只由 orchestrator")
         self.assertEqual([f.split(":")[0] for f in found], [DEV])
         for allowed in ("orchestrator", "devops"):
-            self.creators[DEV] = allowed
+            with closing(sqlite3.connect(self.db)) as c, c:
+                c.execute("UPDATE tasks SET created_by=? WHERE id=?", (allowed, DEV))
             self.assertEqual(self.findings("工作卡只由 orchestrator"), [])
 
     def test_developer_codex_prompt_and_skills_cover_goal_mode_and_scope_overrides(self):
