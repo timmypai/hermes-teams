@@ -22,6 +22,7 @@ metadata:
    - 若 EPIC 設 `Stop-After: ci`（尚未開放 review）：用 `devflow pr submit` 開 PR，待 CI 綠後執行 `devflow checkpoint <slug> <task-id> --dir .` 再 `kanban_block(kind="dependency", reason=...)`（不要 `kanban_request_review`）。
 
 ## 2. 出貨（`[SHIP]` 卡，主 checkout）
+- 流程與出貨權威以版控 `devflow-devops` 與 repo `.devflow/config.env` 為準（不依賴自生私有技能）。在 `Mode: deliver`（且未設 `Stop-After: review`）下，若 `deploys=true` 且 `deploy_manual_only=false`，PR 通過全部審查與 CI 閘門後的 `devflow ship merge` 與隨之觸發的標準 `deploy.yml` 屬既定出貨路徑，無需再發 `needs_input` 請示「是否允許部署」。
 1. 從 parent 的 metadata 取 `pr_number`，body 找 `EPIC: t_xxx`。parent `[ADV]` 的 `verdict` 是 `revise` → 不合併，`kanban_complete(summary="未出貨：advisor 建議調整", metadata={"shipped": false, "reason": "advisor 建議調整"})`。沒有 PR parent 的 `[SHIP] 整合驗收` 直接做第 4、5 步。
 2. `gh pr view N --json state,mergeable,headRefOid,statusCheckRollup,mergeCommit`；已 merged 跳第 4 步；`devflow-ci` 紅或有衝突見 §4。
 3. 執行 `devflow ship merge <slug> N`（不要直接 `gh pr merge`），依結束碼：

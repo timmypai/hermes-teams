@@ -3,7 +3,11 @@ from __future__ import annotations
 
 import fnmatch
 import re
+from datetime import date
 from pathlib import PurePosixPath
+from typing import Any
+
+from . import pipeline as pipeline_lib, policy as policy_lib
 
 ALLOWED_SCOPE_RE = re.compile(r"^\s*Allowed-Scope[：:]\s*(.+)$", re.M | re.I)
 OUT_OF_SCOPE_RE = re.compile(r"^\s*Out-of-Scope[：:]\s*(.+)$", re.M | re.I)
@@ -272,6 +276,104 @@ def body_hygiene_leaks(text: str) -> list[str]:
 
 _CARD_SECTION_HEAD_RE = re.compile(r"^##[ \t]+(.+?)[ \t]*$", re.M)
 _CLAUSE_SPLIT_RE = re.compile(r"[\n。；;]+")
+_USER_SECTION_RE = re.compile(r"^##[ \t]+(?:使用者原話|使用者決定)[ \t]*\n.*?(?=^## |\Z)", re.M | re.S)
+IMMUTABLE_DECISION_LINE_RE = re.compile(r"^-\s*\[E#(\d+)\s+(\d{4}-\d{2}-\d{2})\]\s+(.+?)\s*$")
+_DECISION_EID_LOOSE_RE = re.compile(r"\[\s*E#\s*(\d+)\b")
+
+
+def strip_user_sections(body: str | None) -> str:
+    """Remove verbatim user sections (`## 使用者原話`, `## 使用者決定`) before leak checks on an EPIC."""
+    return _USER_SECTION_RE.sub("", body or "")
+
+
+def _parse_immutable_decision_entries(body: str | None) -> tuple[dict[int, str], list[int]]:
+    """Return `(entries_by_eid, duplicate_eids)` inside `## 使用者決定` sections."""
+    entries: dict[int, str] = {}
+    duplicates: list[int] = []
+    for heading, raw in parse_card_sections(body):
+        if heading != "使用者決定":
+            continue
+        for line in raw.splitlines():
+            m = IMMUTABLE_DECISION_LINE_RE.match(line.strip())
+            if not m:
+                continue
+            eid = int(m.group(1))
+            clean_line = line.strip()
+            if eid in entries:
+                duplicates.append(eid)
+            else:
+                entries[eid] = clean_line
+    return entries, duplicates
+
+
+def extract_immutable_user_decisions(body: str | None) -> dict[int, str]:
+    """Extract event-keyed verbatim user decision lines (`- [E#<id> YYYY-MM-DD] ...`)."""
+    entries, _ = _parse_immutable_decision_entries(body)
+    return entries
+
+
+def append_verbatim_user_decision(
+    body: str | None,
+    event_id: int,
+    text: str,
+    *,
+    date_str: str | None = None,
+) -> str:
+    """Idempotently append an immutable `- [E#<id> YYYY-MM-DD] <verbatim>` entry under `## 使用者決定`."""
+    raw_body = body or ""
+    eid = int(event_id)
+    if eid in extract_immutable_user_decisions(raw_body):
+        return raw_body
+    norm_text = re.sub(r"\s*\n+\s*", " / ", (text or "").strip()) or "(empty)"
+    stamp = (date_str or date.today().isoformat()).strip()
+    entry_line = f"- [E#{eid} {stamp}] {norm_text}"
+
+    head_m = re.search(r"^##[ \t]+使用者決定[ \t]*\r?$", raw_body, re.M)
+    if not head_m:
+        base = raw_body.rstrip()
+        if not base:
+            return f"## 使用者決定\n{entry_line}\n"
+        return f"{base}\n\n## 使用者決定\n{entry_line}\n"
+
+    sec_start = head_m.end()
+    next_m = re.search(r"^##[ \t]+", raw_body[sec_start:], re.M)
+    sec_end = sec_start + next_m.start() if next_m else len(raw_body)
+    sec_content = raw_body[sec_start:sec_end].rstrip()
+    prefix = raw_body[:sec_start] + (sec_content if sec_content else "")
+    suffix = raw_body[sec_end:]
+    if suffix:
+        return f"{prefix}\n{entry_line}\n\n{suffix.lstrip()}"
+    return f"{prefix}\n{entry_line}\n"
+
+
+def immutable_user_decision_problems(old_body: str | None, new_body: str | None) -> list[str]:
+    """Fail closed when `new_body` deletes, alters, duplicates, or forges `[E#<id>]` decision entries."""
+    old_map, _ = _parse_immutable_decision_entries(old_body)
+    new_map, dup_eids = _parse_immutable_decision_entries(new_body)
+    findings: list[str] = []
+    for eid in sorted(set(dup_eids)):
+        findings.append(f"`## 使用者決定` 中事件 E#{eid} 不可重複出現")
+    for eid, old_line in sorted(old_map.items()):
+        if eid not in new_map:
+            findings.append(f"禁止刪除 `## 使用者決定` 中已鎖定的事件 E#{eid} 原文")
+        elif new_map[eid] != old_line:
+            findings.append(f"禁止改寫 `## 使用者決定` 中已鎖定的事件 E#{eid} 原文")
+    for eid in sorted(set(new_map) - set(old_map)):
+        findings.append(f"禁止透過卡片編輯偽造或新增 `[E#{eid}]` 使用者決定；僅可由 `devflow answer` 寫入")
+    # Also reject malformed/mangled E#<id> tags in ## 使用者決定 that aren't exact existing lines
+    valid_lines = set(old_map.values())
+    for heading, raw in parse_card_sections(new_body):
+        if heading != "使用者決定":
+            continue
+        for raw_line in raw.splitlines():
+            s = raw_line.strip()
+            if not s or IMMUTABLE_DECISION_LINE_RE.match(s):
+                continue
+            if (lm := _DECISION_EID_LOOSE_RE.search(s)) and s not in valid_lines:
+                findings.append(
+                    f"`## 使用者決定` 中的 `[E#{lm.group(1)}]` 格式受損或遭改寫；請完整保留原始 `- [E#...] YYYY-MM-DD` 行"
+                )
+    return findings
 
 
 def parse_card_sections(body: str | None) -> list[tuple[str, str]]:
@@ -312,36 +414,39 @@ def _compile_patterns(raw_patterns: list[str] | tuple[str, ...], *, flags: int =
     return compiled
 
 
-def post_handoff_problems(kind: str | None, body: str | None, handoff_rules: dict | None) -> list[str]:
-    """Detect post-handoff lifecycle criteria (review/approval, merge/deploy, live acceptance)
-    leaked into author-stage card sections before handoff, driven declaratively by policy rules."""
-    if not isinstance(handoff_rules, dict):
-        return []
-    target_cards = {str(k).strip().upper() for k in (handoff_rules.get("cards") or ()) if str(k).strip()}
-    if not kind or kind.strip().upper() not in target_cards:
-        return []
-    excluded_sections = {str(s).strip() for s in (handoff_rules.get("excluded_sections") or ()) if str(s).strip()}
-    if done_heading := str(handoff_rules.get("done_heading") or "").strip():
-        excluded_sections.add(done_heading.lstrip("#").strip())
-    excluded_fields = list(handoff_rules.get("excluded_fields") or ())
-    negations = _compile_patterns(handoff_rules.get("negation_prefixes") or (), flags=re.I)
-
-    compiled_rules: list[tuple[str, str, list[re.Pattern[str]]]] = []
-    for item in handoff_rules.get("post_handoff_clauses") or ():
+def _compile_clause_rules(
+    raw_clauses: list[dict[str, Any]] | tuple[dict[str, Any], ...] | None,
+    *,
+    default_label: str,
+) -> list[tuple[str, str, list[re.Pattern[str]]]]:
+    compiled: list[tuple[str, str, list[re.Pattern[str]]]] = []
+    for item in raw_clauses or ():
         if not isinstance(item, dict):
             continue
         stage = str(item.get("stage") or "downstream").strip()
-        label = str(item.get("label") or item.get("id") or "下游階段條件").strip()
+        label = str(item.get("label") or item.get("id") or default_label).strip()
         pats = _compile_patterns(item.get("patterns") or (), flags=re.I)
         if pats:
-            compiled_rules.append((stage, label, pats))
+            compiled.append((stage, label, pats))
+    return compiled
+
+
+def _scan_clause_rules(
+    body: str | None,
+    compiled_rules: list[tuple[str, str, list[re.Pattern[str]]]],
+    *,
+    excluded_sections: set[str] | None = None,
+    excluded_fields: list[str] | tuple[str, ...] = (),
+    negations: list[re.Pattern[str]] = (),
+) -> list[tuple[str, str, str, str]]:
+    """Scan body sections against compiled clause rules, deduplicating `(sec_label, stage, label)`."""
     if not compiled_rules:
         return []
-
-    findings: list[str] = []
-    seen_hits: set[tuple[str, str, str]] = set()
+    skip_secs = excluded_sections or set()
+    hits: list[tuple[str, str, str, str]] = []
+    seen: set[tuple[str, str, str]] = set()
     for heading, raw_section in parse_card_sections(body):
-        if heading in excluded_sections:
+        if heading in skip_secs:
             continue
         cleaned = strip_excluded_card_fields(raw_section, excluded_fields)
         if not cleaned.strip():
@@ -356,19 +461,95 @@ def post_handoff_problems(kind: str | None, body: str | None, handoff_rules: dic
                     m = pat.search(clause_str)
                     if not m:
                         continue
-                    prefix = clause_str[max(0, m.start() - 28):m.start()]
-                    if any(neg.search(prefix) for neg in negations):
-                        continue
-                    snippet = m.group(0).strip()
+                    if negations:
+                        prefix = clause_str[max(0, m.start() - 28):m.start()]
+                        if any(neg.search(prefix) for neg in negations):
+                            continue
                     sig = (sec_label, stage, label)
-                    if sig in seen_hits:
+                    if sig in seen:
                         break
-                    seen_hits.add(sig)
-                    findings.append(
-                        f"{sec_label} 不可要求{label}（「{snippet}」屬於送審後 `{stage}` 階段）："
-                        "goal_mode 會在送審前卡死；請只寫送審前可驗證交付，或移入 `Non-Goals` / repo 政策 / `[SHIP]` / EPIC"
-                    )
+                    seen.add(sig)
+                    hits.append((sec_label, stage, label, m.group(0).strip()))
                     break
+    return hits
+
+
+def post_handoff_problems(kind: str | None, body: str | None, handoff_rules: dict | None) -> list[str]:
+    """Detect post-handoff lifecycle criteria (review/approval, merge/deploy, live acceptance)
+    leaked into author-stage card sections before handoff, driven declaratively by policy rules."""
+    if not isinstance(handoff_rules, dict):
+        return []
+    target_cards = {str(k).strip().upper() for k in (handoff_rules.get("cards") or ()) if str(k).strip()}
+    if not kind or kind.strip().upper() not in target_cards:
+        return []
+    excluded_sections = {str(s).strip() for s in (handoff_rules.get("excluded_sections") or ()) if str(s).strip()}
+    if done_heading := str(handoff_rules.get("done_heading") or "").strip():
+        excluded_sections.add(done_heading.lstrip("#").strip())
+    excluded_fields = list(handoff_rules.get("excluded_fields") or ())
+    negations = _compile_patterns(handoff_rules.get("negation_prefixes") or (), flags=re.I)
+    compiled_rules = _compile_clause_rules(
+        handoff_rules.get("post_handoff_clauses"), default_label="下游階段條件"
+    )
+    findings: list[str] = []
+    for sec_label, stage, label, snippet in _scan_clause_rules(
+        body,
+        compiled_rules,
+        excluded_sections=excluded_sections,
+        excluded_fields=excluded_fields,
+        negations=negations,
+    ):
+        findings.append(
+            f"{sec_label} 不可要求{label}（「{snippet}」屬於送審後 `{stage}` 階段）："
+            "goal_mode 會在送審前卡死；請只寫送審前可驗證交付，或移入 `Non-Goals` / repo 政策 / `[SHIP]` / EPIC"
+        )
+    return findings
+
+
+def ship_contract_problems(
+    kind: str | None,
+    body: str | None,
+    *,
+    epic_body: str | None = None,
+    repo_cfg: dict[str, str] | None = None,
+    ship_rules: dict[str, Any] | None = None,
+) -> list[str]:
+    """Detect self-contradictory anti-merge / anti-auto-deploy directives on `[SHIP]` cards
+    under active `deliver` EPICs."""
+    rules = ship_rules if isinstance(ship_rules, dict) else policy_lib.ship_contract_rules()
+    target_cards = {str(k).strip().upper() for k in (rules.get("cards") or ()) if str(k).strip()}
+    if not kind or kind.strip().upper() not in target_cards:
+        return []
+    if epic_body is not None:
+        epic_mode, _ = parse_epic_mode(epic_body)
+        allow_write_override, _ = parse_epic_allow_write(epic_body)
+        mode_cfg = policy_lib.mode_config(None, epic_mode)
+        pipe_spec = pipeline_lib.parse_epic_pipeline(epic_body, epic_mode=epic_mode)
+        effective_allow_write = bool(mode_cfg.get("allow_write", True)) and (allow_write_override is not False)
+        if (not effective_allow_write) or (not pipeline_lib.requires_ship_for_epic(pipe_spec, mode_cfg)):
+            return []
+
+    excluded_fields = list(rules.get("excluded_fields") or ())
+    merge_rules = _compile_clause_rules(rules.get("forbid_merge_clauses"), default_label="禁止或擱置標準合併")
+    findings: list[str] = []
+    for sec_label, _stage, label, snippet in _scan_clause_rules(
+        body, merge_rules, excluded_fields=excluded_fields
+    ):
+        findings.append(
+            f"{sec_label} 違反交付契約（{label}：「{snippet}」）："
+            "在 `Mode: deliver`（且未設 `Stop-After: review`）下，`[SHIP]` 通過既有審查與 CI 閘門後必須執行標準 `devflow ship merge`"
+        )
+
+    if repo_cfg is not None and policy_lib.repo_deploys(repo_cfg) and not policy_lib.repo_deploy_manual_only(repo_cfg):
+        deploy_rules = _compile_clause_rules(
+            rules.get("forbid_auto_deploy_clauses"), default_label="禁止標準自動部署"
+        )
+        for sec_label, _stage, label, snippet in _scan_clause_rules(
+            body, deploy_rules, excluded_fields=excluded_fields
+        ):
+            findings.append(
+                f"{sec_label} 與 repo 部署宣告衝突（{label}：「{snippet}」）："
+                "本 repo 設為 `DEVFLOW_DEPLOY=true` 且 `DEVFLOW_DEPLOY_MANUAL_ONLY=false`，標準合併即依契約自動部署，不可在 `[SHIP]` 卡禁止觸發部署"
+            )
     return findings
 
 

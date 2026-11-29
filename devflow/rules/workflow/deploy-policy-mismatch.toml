@@ -1,6 +1,6 @@
 id = "deploy_policy_mismatch"
 kind = "cross_file"
-severity = "warn"
+severity = "error"
 message = "DEVFLOW_DEPLOY_MANUAL_ONLY=false 已啟用自動部署，但 AGENTS.md 仍殘留「merge 不部署／僅手動觸發」的過時規則，請同步更新文件"
 
 [[when]]

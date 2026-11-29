@@ -207,12 +207,42 @@
           ]
         }
       ]
+    },
+    "ship_contract_rules": {
+      "cards": ["SHIP"],
+      "excluded_fields": ["Non-Goals", "Out-of-Scope", "EPIC"],
+      "forbid_merge_clauses": [
+        {
+          "id": "forbid_ship_merge",
+          "label": "禁止或擱置標準合併",
+          "patterns": [
+            "不把.{0,16}(?:核准|PR|CI).{0,16}當成.{0,12}(?:合併|部署)",
+            "未另獲(?:使用者|人類|管理者)?(?:放行|授權|核准)[^。\\n;；]{0,20}(?:不|不得|禁止)[^。\\n;；]{0,16}(?:合併|merge)",
+            "不合併[、，,\\s]+不(?:啟用自動合併|觸發部署|部署)",
+            "(?:只|僅|先)(?:做|執行)?(?:唯讀|只讀|PR)(?:核對|檢查|驗收)[^。\\n;；]{0,24}(?:不|不得|禁止)[^。\\n;；]{0,12}(?:合併|merge)",
+            "(?:禁止|不得|不|勿)(?:自行)?(?:合併\\s*PR|merge\\s*PR|執行\\s*devflow\\s+ship\\s+merge|啟用自動合併)"
+          ]
+        }
+      ],
+      "forbid_auto_deploy_clauses": [
+        {
+          "id": "forbid_ship_auto_deploy",
+          "label": "禁止 repo 已宣告之標準自動部署",
+          "patterns": [
+            "(?:不|不得|禁止)(?:因|為)補件(?:觸發|執行)(?:標準)?部署",
+            "未另獲(?:使用者|人類|管理者)?(?:放行|授權|核准)[^。\\n;；]{0,20}(?:不|不得|禁止)[^。\\n;；]{0,16}(?:觸發)?部署",
+            "(?:禁止|不得|不)(?:觸發|執行)(?:標準|自動)?部署"
+          ]
+        }
+      ]
     }
   },
   "worker_config": {
     "agent.max_turns": "150",
     "agent.run_budget_seconds": "2400",
-    "terminal.timeout": "1800"
+    "terminal.timeout": "1800",
+    "curator.enabled": "false",
+    "auxiliary.background_review.enabled": "false"
   },
   "common_env": {
     "GIT_CONFIG_GLOBAL": "/opt/data/devflow/gitconfig",
