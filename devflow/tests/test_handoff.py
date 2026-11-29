@@ -229,11 +229,21 @@ class AtomicScopeMerge(unittest.TestCase):
         _, ok5 = handoff_lib.merge_allowed_scope_into_body(base, ["config", "config.v1"], epic_body=None)
         self.assertIn("config.v1", ok5)
 
+    def test_literal_roots_keep_git_identity(self) -> None:
+        for actual in ("config", ".config", "..config"):
+            for allowed in ("config", ".config", "..config"):
+                for prefix in ("", "./", "././"):
+                    path = actual + "/file"
+                    result = scope_lib.classify_paths_against_scope([path], allowed_scope=[prefix + allowed + "/**"])
+                    self.assertEqual(result["allowed"], [path] if actual == allowed else [], (path, allowed))
+
     def test_globs_overlap_precision_and_zero_false_negatives_property(self) -> None:
         # Conservative bounds preserve genuinely disjoint shapes without violating scope.match_glob soundness
         for a, b in (
             ("src/foo.py", "src/foobar.py"),
             ("src/*_test.py", "src/*.ts"),
+            (".env", "env"),
+            (".devflow/**", "devflow/a.py"),
         ):
             self.assertFalse(handoff_lib._globs_overlap(a, b), (a, b))
             self.assertFalse(handoff_lib._globs_overlap(b, a), (b, a))
@@ -244,8 +254,6 @@ class AtomicScopeMerge(unittest.TestCase):
             ("src/a*", "src*/private.py"),
             ("src/**src/a?.py", "src/?x.py"),
             ("src/**src", "src"),
-            (".env", "env"),
-            (".devflow/**", "devflow/a.py"),
             ("app/[!z-a].py", "app/[z].py"),
             ("app/[! -~].py", "app/[! -~]*.py"),
             ("app/[id]", "app/**/page.tsx"),
@@ -331,7 +339,7 @@ class BinDevflowHandoffIntegration(unittest.TestCase):
     def test_plan_rules_and_check_card_catch_missing_arch_target_files(self) -> None:
         epic_body = (
             "Mode: deliver\n## 目標\ng\n## 不能碰\n- `deploy/**`\n## 驗收\n- AC-1 [lib] x\n"
-            "  - S1 [smoke]\n    - Given a\n    - When b\n    - Then c\n"
+            "  - S1 驗證交接\n    - Given a\n    - When b\n    - Then c\n"
         )
         cards = {
             "t_ep1": {"id": "t_ep1", "title": "[EPIC] e", "status": "todo", "assignee": "orchestrator",
@@ -375,7 +383,7 @@ class BinDevflowHandoffIntegration(unittest.TestCase):
     def test_empty_or_invalid_arch_handoff_never_silently_bypasses_scope_check(self) -> None:
         epic_body = (
             "Mode: deliver\n## 目標\ng\n## 驗收\n- AC-1 [lib] x\n"
-            "  - S1 [smoke]\n    - Given a\n    - When b\n    - Then c\n"
+            "  - S1 驗證交接\n    - Given a\n    - When b\n    - Then c\n"
         )
         base_cards = {
             "t_ep1": {"id": "t_ep1", "title": "[EPIC] e", "status": "todo", "assignee": "orchestrator",
@@ -501,7 +509,7 @@ class BinDevflowHandoffIntegration(unittest.TestCase):
     def test_ancestor_arch_chain_step_handoffs_and_cmd_check_handoff(self) -> None:
         epic_body = (
             "Mode: deliver\n## 目標\ng\n## 驗收\n- AC-1 [lib] x\n"
-            "  - S1 [smoke]\n    - Given a\n    - When b\n    - Then c\n"
+            "  - S1 驗證交接\n    - Given a\n    - When b\n    - Then c\n"
         )
         cards = {
             "t_ep1": {"id": "t_ep1", "title": "[EPIC] e", "status": "todo", "assignee": "orchestrator",

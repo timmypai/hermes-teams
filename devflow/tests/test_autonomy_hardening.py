@@ -14,7 +14,8 @@ from contextlib import closing, redirect_stdout
 from pathlib import Path
 from types import SimpleNamespace
 
-from test_judgment import KIT, REPO, load_devflow
+from test_judgment import KIT, REPO, Fake, load_devflow
+from test_kanban_writes import native_interpreter
 
 if str(KIT) not in sys.path:
     sys.path.insert(0, str(KIT))
@@ -98,7 +99,7 @@ class ShipContractLintTests(unittest.TestCase):
         self.repo = self.root / "repo"
         (self.repo / ".devflow").mkdir(parents=True)
         (self.repo / ".devflow" / "config.env").write_text(
-            "DEVFLOW_DEPLOY=true\nDEVFLOW_DEPLOY_MANUAL_ONLY=false\n", encoding="utf-8"
+            "DEVFLOW_DEPLOY=true\n", encoding="utf-8"
         )
         (self.root / "state" / "repos.json").write_text(
             json.dumps({"b": {"slug": "b", "repo": REPO, "path": str(self.repo), "contract": False}}),
@@ -133,7 +134,7 @@ class ShipContractLintTests(unittest.TestCase):
         else:
             os.environ["DEVFLOW_HERMES_DATA"] = self._old_env
 
-    def test_ship_contract_rejects_anti_merge_and_anti_deploy_in_deliver_mode_across_all_gates(self) -> None:
+    def test_ship_contract_rejects_anti_merge_in_deliver_mode_across_all_gates(self) -> None:
         bad_ship = (
             "## 目標\n確認補件已達標。\n"
             "## 驗收\n覆蓋：AC-1\n"
@@ -158,7 +159,6 @@ class ShipContractLintTests(unittest.TestCase):
         out = json.loads(buf.getvalue())
         self.assertFalse(out["ok"])
         self.assertTrue(any("devflow ship merge" in f for f in out["findings"]), out)
-        self.assertTrue(any("DEVFLOW_DEPLOY_MANUAL_ONLY=false" in f for f in out["findings"]), out)
 
         # 2. _validate_edit_op rejects
         with closing(sqlite3.connect(self.db)) as c, c:
@@ -167,7 +167,6 @@ class ShipContractLintTests(unittest.TestCase):
             )
         edit_errs = self.df._validate_edit_op("b", {"op": "edit", "task": "t_sh01", "body": bad_ship})
         self.assertTrue(any("devflow ship merge" in e for e in edit_errs), edit_errs)
-        self.assertTrue(any("DEVFLOW_DEPLOY_MANUAL_ONLY=false" in e for e in edit_errs), edit_errs)
 
         # 3. plan_rules rejects
         cards = {
@@ -187,7 +186,7 @@ class ShipContractLintTests(unittest.TestCase):
 
         # 4. Standard SHIP body (even mentioning 嚴禁 admin merge) passes cleanly
         good_ship = (
-            "## 目標\n確認 exact-head APPROVED 與 CI 全綠後執行 devflow ship merge 並追蹤標準部署。\n"
+            "## 目標\n確認 exact-head APPROVED 與 CI 全綠後執行 devflow ship merge；獲得環境授權後才觸發部署。\n"
             "## 驗收\n覆蓋：AC-1\n嚴禁 admin merge。\n"
             "EPIC: t_ep01\n"
         )
@@ -207,19 +206,18 @@ class ShipContractLintTests(unittest.TestCase):
         self.assertTrue(json.loads(buf2.getvalue())["ok"])
         self.assertEqual(self.df._validate_edit_op("b", {"op": "edit", "task": "t_sh01", "body": good_ship}), [])
 
-    def test_ship_contract_respects_manual_deploy_setting_and_stop_after_review(self) -> None:
-        # DEVFLOW_DEPLOY_MANUAL_ONLY=true allows deploy hold, still rejects forbidding merge
+    def test_ship_contract_allows_separate_deploy_authorization_and_respects_stop_after_review(self) -> None:
         manual_ship = (
             "## 目標\n執行 devflow ship merge 合併 PR。\n"
-            "## 驗收\n覆蓋：AC-1\n手動部署模式：未另獲放行不觸發部署。\nEPIC: t_ep01\n"
+            "## 驗收\n覆蓋：AC-1\n不把 PR 核准當成部署授權。未另獲放行不觸發部署。\nEPIC: t_ep01\n"
         )
         probs_manual = scope_lib.ship_contract_problems(
-            "SHIP", manual_ship, epic_body=self.deliver_epic, repo_cfg={"DEVFLOW_DEPLOY": "true", "DEVFLOW_DEPLOY_MANUAL_ONLY": "true"}
+            "SHIP", manual_ship, epic_body=self.deliver_epic
         )
         self.assertEqual(probs_manual, [])
 
         probs_forbid_merge = scope_lib.ship_contract_problems(
-            "SHIP", "禁止合併 PR。\nEPIC: t_ep01\n", epic_body=self.deliver_epic, repo_cfg={"DEVFLOW_DEPLOY": "true", "DEVFLOW_DEPLOY_MANUAL_ONLY": "true"}
+            "SHIP", "禁止合併 PR。\nEPIC: t_ep01\n", epic_body=self.deliver_epic
         )
         self.assertTrue(probs_forbid_merge)
 
@@ -230,7 +228,6 @@ class ShipContractLintTests(unittest.TestCase):
                 "SHIP",
                 "只做唯讀核對，不合併、不觸發部署。",
                 epic_body=review_stop_epic,
-                repo_cfg={"DEVFLOW_DEPLOY": "true", "DEVFLOW_DEPLOY_MANUAL_ONLY": "false"},
             ),
             [],
         )
@@ -252,8 +249,7 @@ class ImmutableVerbatimUserDecisionsTests(unittest.TestCase):
         os.environ["DEVFLOW_HERMES_DATA"] = str(self.root / "data")
         self.addCleanup(self._restore_env)
         self.df = load_devflow(self.root)
-        # Ensure tests exercise local SQLite transaction path deterministically regardless of container /opt/hermes
-        self.df.HERMES_PY = "/nonexistent-hermes-python"
+        self.df.HERMES_PY = native_interpreter()
 
     def _restore_env(self) -> None:
         if self._old_env is None:
@@ -270,7 +266,8 @@ class ImmutableVerbatimUserDecisionsTests(unittest.TestCase):
         with closing(sqlite3.connect(self.db)) as c, c:
             c.executescript("""
                 CREATE TABLE tasks (id TEXT PRIMARY KEY, title TEXT, body TEXT, status TEXT, block_kind TEXT, assignee TEXT);
-                CREATE TABLE task_events (id INTEGER PRIMARY KEY AUTOINCREMENT, task_id TEXT, kind TEXT, payload TEXT, created_at INTEGER);
+                CREATE TABLE task_events (id INTEGER PRIMARY KEY AUTOINCREMENT, task_id TEXT, kind TEXT,
+                    payload TEXT, created_at INTEGER, run_id INTEGER);
             """)
             c.execute("INSERT INTO tasks VALUES ('t_ep1', '[EPIC] root', ?, 'blocked', 'needs_input', 'orchestrator')", (epic_body,))
             c.execute("INSERT INTO tasks VALUES ('t_sh1', '[SHIP] s', ?, 'blocked', 'needs_input', 'devops')", (child_body,))
@@ -281,7 +278,7 @@ class ImmutableVerbatimUserDecisionsTests(unittest.TestCase):
         self.df.resume = lambda board, tid, note: resumed.append((tid, note)) or f"resumed {tid}"
 
         sha = "9a796b300f1a272669dfe1f7cbc8fc9348a1044b"
-        ans_epic = f"選 B。合併已核准 head（{sha}）並依 config.env 標準自動部署。"
+        ans_epic = f"選 B。合併已核准 head（{sha}），取得環境授權後再明確觸發部署。"
         self.df.answer("b", "t_ep1", 5929, ans_epic, "orchestrator")
 
         with closing(sqlite3.connect(self.db)) as c:
@@ -306,7 +303,7 @@ class ImmutableVerbatimUserDecisionsTests(unittest.TestCase):
         )
 
         # Paraphrasing an existing [E#5929] line fails
-        paraphrased = stored2.replace("並依 config.env 標準自動部署。", "但先不部署。")
+        paraphrased = stored2.replace("取得環境授權後再明確觸發部署。", "但先不部署。")
         errs_para = self.df._validate_edit_op("b", {"op": "edit", "task": "t_ep1", "body": paraphrased})
         self.assertTrue(any("禁止改寫" in e and "E#5929" in e for e in errs_para), errs_para)
 
@@ -330,8 +327,8 @@ class DoctorDeployPolicyErrorTests(unittest.TestCase):
         repo = Path(tempfile.mkdtemp(prefix="devflow-doc-err-"))
         self.addCleanup(shutil.rmtree, repo, ignore_errors=True)
         (repo / ".devflow").mkdir()
-        (repo / ".devflow" / "config.env").write_text("DEVFLOW_DEPLOY_MANUAL_ONLY=false\n", encoding="utf-8")
-        (repo / "AGENTS.md").write_text("merge 不部署，部署與控制僅走手動。\n", encoding="utf-8")
+        (repo / ".devflow" / "config.env").write_text("DEVFLOW_DEPLOY=true\n", encoding="utf-8")
+        (repo / "AGENTS.md").write_text("PR 合併後由 deploy workflow 自動部署。\n", encoding="utf-8")
 
         conflicts = prompt_audit.scan_repo_agents_conflicts(repo)
         self.assertEqual(len(conflicts), 1)
@@ -347,6 +344,8 @@ class DoctorDeployPolicyErrorTests(unittest.TestCase):
             encoding="utf-8",
         )
         df = load_devflow(root)
+        df.run = Fake(df).run
+        df.standard_lib.sync_standard_files(repo, df.TEMPLATE, repo_cfg=policy_lib.load_repo_config(repo))
         df.binding_plan = lambda slug: ({"id": "p_1"}, [], [])
         df.deploy_readiness = lambda slug: []
 
@@ -355,6 +354,8 @@ class DoctorDeployPolicyErrorTests(unittest.TestCase):
             df.cmd_repo_doctor(SimpleNamespace(slug="b"))
         self.assertEqual(cm.exception.code, 1)
         rep = json.loads(buf.getvalue().strip().splitlines()[-1])
+        self.assertTrue(rep["standard_delivery"]["ok"])
+        self.assertTrue(rep["judgment_token_isolated"])
         self.assertEqual(rep["agents_md_warnings"][0]["severity"], "error")
 
 

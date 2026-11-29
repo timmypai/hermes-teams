@@ -8,7 +8,7 @@ JSON report into the report, and gates on it. Run from the repo root.
 Exit 0 = pass, 1 = gate failed, 2 = usage / unreadable input.
 
   acceptance.py event --id ID --runner shell --phase given|when|then --title T
-                      --status passed|failed|not-run [--smoke] [--error TEXT]
+                      --status passed|failed|not-run [--error TEXT]
       append one event line to $DEVFLOW_EVENTS (default $DEVFLOW_EVIDENCE/scenario-events.jsonl)
   acceptance.py build --kind K [--health passed|failed|none] [--playwright-exit N] [--problem TEXT ...]
       $DEVFLOW_EVIDENCE/scenario-events.jsonl + playwright-report.json -> acceptance.json,
@@ -42,7 +42,7 @@ SPEC_ID = re.compile(r"^(t_[0-9A-Za-z]+/AC-\d+\.S\d+)(?:\s|$)")
 PHASES = ("given", "when", "then")
 RUNNERS = ("playwright", "shell")
 EVENT_STATUS = ("passed", "failed", "not-run")
-KINDS = ("pr", "base", "integration", "push", "deploy", "repro", "local")
+KINDS = ("pr", "base", "integration", "push", "repro", "local")
 HEALTH = ("passed", "failed", "none")
 COVERS = re.compile(r"^[ \t]*Covers:[ \t]*(.*?)[ \t]*$", re.M)
 EXEMPT = re.compile(r"^[ \t]*(Already-met|Base-unverifiable):[ \t]*(\S*)[ \t]*(.*?)[ \t]*$", re.M)
@@ -119,7 +119,7 @@ def cmd_event(a: argparse.Namespace) -> int:
         print(f"acceptance event: '{a.id}' is not a scenario id like t_ab12/AC-1.S1", file=sys.stderr)
         return 2
     path = Path(os.environ.get("DEVFLOW_EVENTS") or evidence_dir() / "scenario-events.jsonl")
-    ev = {"id": a.id, "runner": a.runner, "smoke": a.smoke, "phase": a.phase, "title": clean(a.title),
+    ev = {"id": a.id, "runner": a.runner, "phase": a.phase, "title": clean(a.title),
           "status": a.status, "error": clean(a.error, MAX_ERROR)}
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("a", encoding="utf-8") as f:
@@ -149,13 +149,15 @@ def read_events(path: Path, problems: list[str]) -> dict[str, list[dict]]:
 
 
 def run_outcome(test: dict) -> tuple[str, str]:
-    """(passed|failed|skipped, error) of one Playwright test (retries are 0: the last result counts)."""
+    """(passed|failed|skipped|structure, error) of one Playwright test; the last result counts."""
     results = test.get("results") or []
     last = results[-1] if results else {}
     if test.get("status") == "skipped" or last.get("status") == "skipped":
         return "skipped", ""
     if test.get("status") == "expected" and last.get("status") == "passed":
         return "passed", ""
+    if test.get("status") != "unexpected" or last.get("status") not in ("failed", "timedOut"):
+        return "structure", f"inconclusive Playwright result: {test.get('status')} / {last.get('status')}"
     errors = [last.get("error"), *(last.get("errors") or [])]
     msg = next((str(e["message"]) for e in errors if isinstance(e, dict) and e.get("message")), "")
     return "failed", clean(msg or f"playwright status {last.get('status') or test.get('status')}", MAX_ERROR)
@@ -181,15 +183,13 @@ def read_playwright(path: Path, problems: list[str]) -> dict[str, list[dict]] | 
         for spec in suite.get("specs") or []:
             title = str(spec.get("title", ""))
             m = SPEC_ID.match(title)
-            tags = {str(t).lstrip("@") for t in spec.get("tags") or []}
             for test in spec.get("tests") or []:
                 if not m:
                     problems.append(f"playwright test without a scenario id (define it with scenario() from "
                                     f".devflow/ui/ac.ts): {spec.get('file', '?')}: {title}")
                     continue
                 outcome, error = run_outcome(test)
-                runs.setdefault(m.group(1), []).append(
-                    {"outcome": outcome, "error": error, "smoke": "@smoke" in title.split() or "smoke" in tags})
+                runs.setdefault(m.group(1), []).append({"outcome": outcome, "error": error})
     return runs
 
 
@@ -203,6 +203,8 @@ def assemble(sid: str, evs: list[dict], runs: list[dict], ev_dir: Path) -> dict:
         why.append("defined by more than one runner")
     if len(runs) > 1:
         why.append(f"ran {len(runs)} times (one test per scenario id; duplicate id or several Playwright projects?)")
+    if runners == {"playwright"} and not runs:
+        why.append("phase events without a matching Playwright result")
     seq = [e.get("phase") for e in evs]
     if seq != list(PHASES[: len(seq)]):
         why.append(f"phases recorded as {seq}; want given, when, then, once each and in that order")
@@ -219,6 +221,10 @@ def assemble(sid: str, evs: list[dict], runs: list[dict], ev_dir: Path) -> dict:
         why.append(f"step results {[s['status'] for s in steps]} are inconsistent (a phase ran after a failure)")
     outcome = runs[0]["outcome"] if len(runs) == 1 else None
     run_error = runs[0]["error"] if len(runs) == 1 else ""
+    if outcome == "structure":
+        why.append(run_error)
+    elif outcome == "passed" and "f" in pattern:
+        why.append("Playwright passed but a phase failed")
 
     failed_phase = None
     if outcome == "skipped":
@@ -243,7 +249,6 @@ def assemble(sid: str, evs: list[dict], runs: list[dict], ev_dir: Path) -> dict:
     safe = safe_id(sid)
     candidates = [f"shots/{safe}.png", *(f"logs/{safe}.{p}.txt" for p in PHASES)]
     return {"id": sid, "runner": "playwright" if runs else str(next(iter(runners), "shell")),
-            "smoke": any(e.get("smoke") is True for e in evs) or any(r["smoke"] for r in runs),
             "status": status, "steps": steps, "failed_phase": failed_phase,
             "evidence": [c for c in candidates if (ev_dir / c).is_file()], "error": clean(error, MAX_ERROR)}
 
@@ -275,8 +280,7 @@ def matrix(report: dict) -> str:
     for s in report["scenarios"]:
         steps = "<br>".join(f"{st['phase'].capitalize()} {cell(st['title'])}: {st['status']}" for st in s["steps"])
         evidence = "<br>".join(f"[{cell(e)}]({e})" for e in s["evidence"])
-        smoke = " @smoke" if s["smoke"] else ""
-        lines.append(f"| {s['id']}{smoke} | {s['status']} | {s['failed_phase'] or ''} | {steps} | {evidence} |")
+        lines.append(f"| {s['id']} | {s['status']} | {s['failed_phase'] or ''} | {steps} | {evidence} |")
     if report["problems"]:
         lines += ["", "## problems", "", *(f"- {cell(p)}" for p in report["problems"])]
     return "\n".join(lines) + "\n"
@@ -307,11 +311,13 @@ def cmd_build(a: argparse.Namespace) -> int:
         problems.append(f"playwright exited {a.playwright_exit} without writing playwright-report.json")
     ids = sorted(set(events) | set(runs or {}), key=sort_key)
     scenarios = [assemble(sid, events.get(sid, []), (runs or {}).get(sid, []), ev_dir) for sid in ids]
-    if a.playwright_exit not in (None, 0) and runs is not None:
-        if not any(s["runner"] == "playwright" and s["status"] != "passed" for s in scenarios) \
-                and not any(p.startswith("playwright") for p in problems):
+    if a.playwright_exit is not None and runs is not None and not any(p.startswith("playwright") for p in problems):
+        failed = any(r["outcome"] == "failed" for tests in runs.values() for r in tests)
+        if a.playwright_exit and not failed:
             problems.append(f"playwright exited {a.playwright_exit} but reported no failing scenario "
                             f"(see the Playwright log)")
+        elif not a.playwright_exit and failed:
+            problems.append("playwright exited 0 but reported a failing scenario")
     report = {"version": 1, "kind": a.kind, "identity": identity(), "health": a.health,
               "scenarios": scenarios, "problems": problems}
     (ev_dir / "acceptance.json").write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
@@ -350,12 +356,14 @@ def cmd_gate(_: argparse.Namespace) -> int:
         return 2
     scenarios = report.get("scenarios") or []
     fails = []
+    if not scenarios:
+        fails.append("no acceptance scenarios ran")
     if report.get("health") == "failed":
         fails.append("health check failed: the service is not reachable, so no scenario ran against it")
     fails += [describe(s) for s in scenarios if s.get("status") != "passed"]
     fails += [f"problem: {p}" for p in report.get("problems") or []]
-    # deploy（只跑 smoke）與 repro（只跑指定情境）本來就是篩過的子集：不比對 PR 的 `Covers:`。
-    body = "" if report.get("kind") in ("deploy", "repro") else pr_body()
+    # repro 只跑使用者指定的情境，不比對 PR 的完整 Covers。
+    body = "" if report.get("kind") == "repro" else pr_body()
     covered: list[str] = []
     if body.strip():
         covered, errs = parse_covers(body)
@@ -393,13 +401,14 @@ def cmd_classify_base(a: argparse.Namespace) -> int:
     exempt, exempt_errs = parse_exemptions(body)
     fails = [f"PR body: {e}" for e in errs + exempt_errs]
     by_id = {s.get("id"): s for s in report.get("scenarios") or []}
-    health_failed = report.get("health") == "failed"
+    run_error = ("health check failed on base (service did not come up)" if report.get("health") == "failed"
+                 else "; ".join(f"problem: {p}" for p in report.get("problems") or []))
     results = []
     for sid in covered:
         s = by_id.get(sid)
         failed_phase = s.get("failed_phase") if s else None
-        if health_failed:
-            verdict, error = "INVALID", "health check failed on base (service did not come up)"
+        if run_error:
+            verdict, error = "INVALID", run_error
         elif s is None:
             verdict, error = "INVALID", "absent from the base report (scenario not defined or not run on base)"
         elif s.get("status") == "passed":
@@ -440,7 +449,6 @@ def main(argv: list[str]) -> int:
     ev.add_argument("--phase", required=True, choices=PHASES)
     ev.add_argument("--title", required=True)
     ev.add_argument("--status", required=True, choices=EVENT_STATUS)
-    ev.add_argument("--smoke", action="store_true")
     ev.add_argument("--error", default="")
     ev.set_defaults(fn=cmd_event)
     b = sub.add_parser("build", help="build acceptance.json from events and the Playwright report")

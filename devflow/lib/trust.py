@@ -12,31 +12,8 @@ from typing import Any
 
 from .scope import match_glob
 
-# Canonical delivery machinery every devflow repo shares (or deploys via runner hooks).
-# Note: `.devflow/verify.sh` is intentionally NOT listed here — adding CLI/lib acceptance
-# scenarios is everyday [DEV] work, verified by `verify-base` + `check acceptance`.
-DELIVERY_FILES_RE = re.compile(
-    r"^(\.devflow/(deploy\.sh|deploy-build\.sh|deploy-post\.sh|capture\.sh|redact\.py|"
-    r"up\.sh|playwright\.sh|operate\.sh|acceptance\.py|verify-base\.sh)|"
-    r"\.github/workflows/deploy\.yml)$"
-)
-
-# Verification harness, declarative repo policy config, and GitHub workflows whose edits change
-# what CI/preflight/judgment checks prove or enforce.
-CONFIG_AND_GATE_RE = re.compile(
-    r"^(\.devflow/(config\.env|check\.py|check\.sh|test\.sh|rules/)|\.github/workflows/)"
-)
-
-# Single source of truth for protected harness / gate files shared by preflight, check pr, and ship merge.
-TRUSTED_HARNESS_RE = re.compile(CONFIG_AND_GATE_RE.pattern + "|" + DELIVERY_FILES_RE.pattern)
-
-CANONICAL_PROTECTED_GLOBS: tuple[str, ...] = (
-    ".github/workflows/**",
-    ".devflow/config.env",
-    ".devflow/check.py",
-    ".devflow/check.sh",
-    ".devflow/test.sh",
-    ".devflow/rules/**",
+# `.devflow/verify.sh` is intentionally not protected: editing acceptance scenarios is everyday [DEV] work.
+_DELIVERY_PATHS = (
     ".devflow/deploy.sh",
     ".devflow/deploy-build.sh",
     ".devflow/deploy-post.sh",
@@ -45,28 +22,35 @@ CANONICAL_PROTECTED_GLOBS: tuple[str, ...] = (
     ".devflow/up.sh",
     ".devflow/playwright.sh",
     ".devflow/operate.sh",
+    ".devflow/authorize-environment.py",
     ".devflow/acceptance.py",
     ".devflow/verify-base.sh",
+    ".github/workflows/deploy.yml",
+    ".github/workflows/operate.yml",
+)
+_GATE_PATHS = (
+    ".devflow/config.env",
+    ".devflow/check.py",
+    ".devflow/check.sh",
+    ".devflow/quality.sh",
+    ".devflow/test.sh",
+    ".devflow/baseline.json",
+)
+_GATE_DIRS = (".devflow/rules", ".github/workflows")
+
+DELIVERY_FILES_RE = re.compile(r"^(?:" + "|".join(map(re.escape, _DELIVERY_PATHS)) + r")\Z")
+CONFIG_AND_GATE_RE = re.compile(r"^(?:" + "|".join(map(re.escape, (*_GATE_PATHS, *_GATE_DIRS))) + r")(?:/|\Z)")
+TRUSTED_HARNESS_RE = re.compile(CONFIG_AND_GATE_RE.pattern + "|" + DELIVERY_FILES_RE.pattern)
+CANONICAL_PROTECTED_GLOBS: tuple[str, ...] = (
+    *(f"{path}/**" for path in _GATE_DIRS),
+    *_GATE_PATHS,
+    *(path for path in _DELIVERY_PATHS if not path.startswith(".github/workflows/")),
 )
 
 
 def protected_globs(extra_patterns: list[str] | None = None) -> list[str]:
     """Return canonical protected harness/gate globs plus repo-specific `DEVFLOW_PROTECTED_PATHS`."""
     return list(dict.fromkeys([*CANONICAL_PROTECTED_GLOBS, *(extra_patterns or [])]))
-
-# Exact-head human approval directive under EPIC `## 使用者決定`:
-#   - 核准保護檔變更：PR #12 <40-hex-sha>
-HUMAN_APPROVAL_RE = re.compile(
-    r"^[ \t]*(?:[-*][ \t]+)?核准保護檔變更[：:][ \t]*PR[ \t]*#?(\d+)[ \t]+([0-9a-fA-F]{40})[ \t]*$",
-    re.M,
-)
-
-# Exact plan-risk consent directive under EPIC `## 使用者決定`:
-#   - 核准計畫風險：t_ep01 <12-hex-plan-hash>
-PLAN_RISK_APPROVAL_RE = re.compile(
-    r"^[ \t]*(?:[-*][ \t]+)?核准計畫風險[：:][ \t]*(t_[0-9A-Za-z]+)[ \t]+([0-9a-fA-F]{12})[ \t]*$",
-    re.M,
-)
 
 FULL_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 PLAN_HASH_RE = re.compile(r"^[0-9a-f]{12}$")
@@ -79,23 +63,43 @@ def sha256_text(text: str | bytes) -> str:
     return hashlib.sha256(data).hexdigest()[:16]
 
 
-def judgment_gh_role(roles: dict[str, Any]) -> tuple[str, str | None, bool]:
-    """Resolve which GitHub credential posts `devflow-judgment`.
+def gh_dir(roles: dict[str, Any], role: str) -> str:
+    """Resolve a configured credential directory; roles must not share or nest directories."""
+    directories = dict(roles["gh"])
+    if override := os.environ.get("DEVFLOW_JUDGMENT_GH_DIR"):
+        directories["judgment"] = override
+    if role not in ("builder", "reviewer", "judgment"):
+        raise ValueError(f"unknown GitHub role: {role}")
+    paths = {}
+    for name in ("builder", "reviewer", "judgment"):
+        raw = directories.get(name)
+        if not raw and role != "judgment" and name != role:
+            continue
+        if not isinstance(raw, str) or not Path(raw).is_absolute():
+            raise ValueError(f"configure gh.{name} with a dedicated absolute credential directory")
+        path = Path(raw).resolve()
+        if name == role and not path.is_dir():
+            raise ValueError(f"gh.{name} directory does not exist: {path}")
+        for other, existing in paths.items():
+            if path.is_relative_to(existing) or existing.is_relative_to(path):
+                raise ValueError(f"gh.{name} and gh.{other} need separate credential directories")
+        paths[name] = path
+    return str(paths[role])
 
-    Returns `(role_name, custom_gh_dir_or_none, isolated)`:
-      - If `DEVFLOW_JUDGMENT_GH_DIR` env is set and exists -> `("judgment", path, True)`
-      - Else if `roles["gh"]` defines `"judgment"` and differs from `"builder"` -> `("judgment", None, True)`
-      - Else falls back to `"builder"` with `isolated=False` so existing 2-account deployments keep working
-        while explicitly reporting `judgment_token_isolated=False`.
-    """
-    gh_dirs = roles.get("gh") or {}
-    env_dir = os.environ.get("DEVFLOW_JUDGMENT_GH_DIR", "").strip()
-    if env_dir:
-        return "judgment", env_dir, Path(env_dir).resolve() != Path(str(gh_dirs.get("builder") or "")).resolve()
-    if "judgment" in gh_dirs and gh_dirs["judgment"]:
-        isolated = str(gh_dirs["judgment"]) != str(gh_dirs.get("builder") or "")
-        return "judgment", None, isolated
-    return "builder", None, False
+
+def gh_env(roles: dict[str, Any], role: str) -> dict[str, str]:
+    """Do not let gh's ambient token precedence override the requested identity."""
+    env = os.environ.copy()
+    for key in ("GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN"):
+        env.pop(key, None)
+    env["GH_CONFIG_DIR"] = gh_dir(roles, role)
+    env["GH_PROMPT_DISABLED"] = "1"
+    return env
+
+
+def judgment_gh_role(roles: dict[str, Any]) -> tuple[str, str, bool]:
+    """Report the isolated directory selection, not authentication or GitHub permissions."""
+    return "judgment", gh_dir(roles, "judgment"), True
 
 
 def is_protected_file(filename: str, extra_patterns: list[str] | None = None) -> bool:
@@ -137,22 +141,6 @@ def protected_file_changes(
             item["hash_changed"] = True
         out.append(item)
     return out
-
-
-def epic_human_approvals(epic_body: str | None) -> set[tuple[int, str]]:
-    """Exact `(pr_number, full_40_sha_lower)` pairs explicitly authorized under EPIC `## 使用者決定`."""
-    m = re.search(r"^##\s*使用者決定[ \t]*\n(.*?)(?=^## |\Z)", epic_body or "", flags=re.M | re.S)
-    if not m:
-        return set()
-    return {(int(hit.group(1)), hit.group(2).lower()) for hit in HUMAN_APPROVAL_RE.finditer(m.group(1))}
-
-
-def epic_plan_risk_approvals(epic_body: str | None) -> set[tuple[str, str]]:
-    """Exact `(epic_id, plan_hash_lower)` pairs explicitly accepted under EPIC `## 使用者決定`."""
-    m = re.search(r"^##\s*使用者決定[ \t]*\n(.*?)(?=^## |\Z)", epic_body or "", flags=re.M | re.S)
-    if not m:
-        return set()
-    return {(hit.group(1), hit.group(2).lower()) for hit in PLAN_RISK_APPROVAL_RE.finditer(m.group(1))}
 
 
 def load_human_approvals(path: Path) -> dict[str, dict[str, Any]]:
@@ -227,6 +215,8 @@ def record_human_approval(
     head = (head_sha or "").strip().lower()
     if not FULL_SHA_RE.fullmatch(head):
         raise ValueError(f"head_sha must be a full 40-char lowercase hex SHA, got {head_sha!r}")
+    if not isinstance(approved_by, str) or not approved_by.strip():
+        raise ValueError("approved_by is required")
     key = f"{repo}#{pr_number}"
     data = load_human_approvals(path)
     rec: dict[str, Any] = {
@@ -234,7 +224,7 @@ def record_human_approval(
         "pr": int(pr_number),
         "head_sha": head,
         "approved_at": int(time.time()),
-        "approved_by": approved_by,
+        "approved_by": approved_by.strip(),
         "note": note,
     }
     data[key] = rec
@@ -251,19 +241,14 @@ def is_human_approved(
     repo: str,
     pr_number: int,
     head_sha: str,
-    epic_body: str | None = None,
 ) -> tuple[bool, str]:
-    """Verify exact-head human approval via `state/human-approvals.json` or EPIC `## 使用者決定`.
-
-    Fails closed when `head_sha` is empty, malformed, or does not equal the recorded full 40-hex SHA.
-    """
+    """Require a completed approval record for this exact repository, PR and head."""
     head = (head_sha or "").strip().lower()
     if not FULL_SHA_RE.fullmatch(head):
         return False, ""
     rec = load_human_approvals(approvals_path).get(f"{repo}#{pr_number}")
-    if isinstance(rec, dict) and str(rec.get("head_sha") or "").lower() == head:
+    if (isinstance(rec, dict) and rec.get("repo") == repo and rec.get("pr") == pr_number
+            and rec.get("head_sha") == head and type(rec.get("approved_at")) is int and rec["approved_at"] > 0
+            and isinstance(rec.get("approved_by"), str) and rec["approved_by"].strip()):
         return True, "state/human-approvals.json"
-    for num, approved_sha in epic_human_approvals(epic_body):
-        if num == int(pr_number) and approved_sha == head:
-            return True, "EPIC ## 使用者決定"
     return False, ""

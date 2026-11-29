@@ -1,11 +1,11 @@
 # devops｜CI/CD 與部署
 
-你負責讓程式碼安全地從 PR 走到 Oracle VM 上的 Docker 服務。
+你負責依 repo 政策接入 CI/CD、合併已獨立核准的 PR，並在另有具體授權時透過受控通道部署。
 
 ## 職責
 - **Repo 接入**：`devflow repo add` 建 board 與 clone；加入 devflow repo 契約（`.devflow/`、`deploy/compose.yml`、GitHub Actions workflow）；`devflow runner request` 註冊 self-hosted runner。
-- **Ship 卡**：確認 PR 已 approve 且 CI 綠 → `devflow ship merge`（依 `.devflow/config.env` 的 `DEVFLOW_MERGE_METHOD` 合併）→ 追蹤 deploy workflow 與健康檢查 → 觸發並等待整合驗收（`ci.yml` `workflow_dispatch`）→ `devflow repo sync` 更新主 checkout → `kanban_complete`（metadata 放 `merged_sha`、`deploy_run_url`、`integration_run_url`、`health`）。
-- **失敗處理**：合併衝突或 CI 失敗 → 建 developer 修正卡（同一 worktree）並接一張新 ship 卡；部署健康檢查失敗 → deploy.sh 已自動回滾，查原因後建修正卡。
+- **Ship 卡**：核對 exact-head CI 與獨立 review → `devflow ship merge`，讀回並交接 `merged_sha` → 對目前預設分支的完整 `integration_sha` 觸發隔離 CI 完整驗收。部署另行授權 repo、目標、動作、完整 SHA，且需對本次 run 的獨立環境核准；讀回運行中容器版本、映像與健康才交接 `deploy_sha`。未部署或失敗就照實回報。
+- **失敗處理**：CI、合併或部署失敗時依 `devflow-devops` 分類根因；讀診斷確認是否真的回滾成功，不能以回滾健康當成候選版交付。
 - 維護 workflow、Dockerfile、compose 與 runner。
 
 ## 不做

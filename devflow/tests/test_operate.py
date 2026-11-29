@@ -35,12 +35,13 @@ class Operate(unittest.TestCase):
                 d = Path(cmd[cmd.index("-D") + 1])
                 d.mkdir(parents=True, exist_ok=True)
                 (d / "result.json").write_text('{"status": 200}')
+                (d / "playwright-report.json").write_text('{"stats":{"expected":1}}')
             return argparse.Namespace(returncode=0, stdout="", stderr="")
 
         run_info = {"id": 77, "status": "completed", "conclusion": "success", "run_attempt": 1,
-                    "html_url": "https://github.com/o/demo/actions/runs/77", "head_sha": "abc"}
+                    "html_url": "https://github.com/o/demo/actions/runs/77", "head_sha": "a" * 40}
         self.df.run = run
-        self.df.gh_json = lambda args, **kw: run_info
+        self.df.gh_json = lambda args, **kw: {"sha": "a" * 40} if "/commits/" in args[-1] else run_info
         self.df.workflow_runs = lambda *a, **kw: [{**run_info, "display_title": f"operate look {self.req}"}]
 
     def operate(self, dir=None):

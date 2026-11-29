@@ -34,15 +34,21 @@ class BuiltinWorkflowRules(unittest.TestCase):
         d = Path(tempfile.mkdtemp(prefix="devflow-lint-xfile-"))
         self.addCleanup(shutil.rmtree, d, ignore_errors=True)
         (d / ".devflow").mkdir()
-        (d / ".devflow" / "config.env").write_text("DEVFLOW_DEPLOY_MANUAL_ONLY=false\n", encoding="utf-8")
-        (d / "AGENTS.md").write_text("# Policy\n\nmerge 不能觸發部署，需手動執行 deploy.yml。\n", encoding="utf-8")
+        config = d / ".devflow" / "config.env"
+        config.write_text("DEVFLOW_DEPLOY=true\n", encoding="utf-8")
+        agents = d / "AGENTS.md"
+        agents.write_text("# Policy\n\nPR 合併後由 deploy workflow 自動部署。\n", encoding="utf-8")
         rules = lint_engine.load_rules(KIT / "rules" / "workflow")
         findings = lint_engine.scan_repo(rules, d)
         ids = {f["id"] for f in findings}
         self.assertIn("deploy_policy_mismatch", ids, findings)
 
-        # When DEVFLOW_DEPLOY_MANUAL_ONLY=true, no mismatch
-        (d / ".devflow" / "config.env").write_text("DEVFLOW_DEPLOY_MANUAL_ONLY=true\n", encoding="utf-8")
+        # Enabled deployments require scoped operator authorization; manual instructions are valid.
+        agents.write_text("merge 不部署；由操作者授權該版本後部署。\n", encoding="utf-8")
+        self.assertEqual([f for f in lint_engine.scan_repo(rules, d) if f["id"] == "deploy_policy_mismatch"], [])
+        # The rule does not apply to repos that do not deploy.
+        config.write_text("DEVFLOW_DEPLOY=false\n", encoding="utf-8")
+        agents.write_text("PR 合併後由 deploy workflow 自動部署。\n", encoding="utf-8")
         self.assertEqual([f for f in lint_engine.scan_repo(rules, d) if f["id"] == "deploy_policy_mismatch"], [])
 
 
@@ -153,16 +159,16 @@ class ImportBoundaryAndDiffPolicy(unittest.TestCase):
         self.addCleanup(shutil.rmtree, d, ignore_errors=True)
         # 1. Root-only AGENTS.md vs nested sub/AGENTS.md & .worktrees/x/AGENTS.md
         (d / ".devflow").mkdir()
-        (d / ".devflow" / "config.env").write_text("DEVFLOW_DEPLOY_MANUAL_ONLY=false\n", encoding="utf-8")
+        (d / ".devflow" / "config.env").write_text("DEVFLOW_DEPLOY=true\n", encoding="utf-8")
         (d / "AGENTS.md").write_text(
-            "# Root clean policy\n# devflow: allow deploy_policy_mismatch\nmerge 不能觸發部署\n"
-            "正文結尾：merge 不能觸發部署（未豁免）。\n",
+            "# Root policy\n# devflow: allow deploy_policy_mismatch\nmerge 會自動部署\n"
+            "正文結尾：merge 會自動部署（未豁免）。\n",
             encoding="utf-8",
         )
         (d / "sub").mkdir()
-        (d / "sub" / "AGENTS.md").write_text("merge 不能觸發部署\n", encoding="utf-8")
+        (d / "sub" / "AGENTS.md").write_text("merge 會自動部署\n", encoding="utf-8")
         (d / ".worktrees" / "wt1").mkdir(parents=True)
-        (d / ".worktrees" / "wt1" / "AGENTS.md").write_text("merge 不能觸發部署\n", encoding="utf-8")
+        (d / ".worktrees" / "wt1" / "AGENTS.md").write_text("merge 會自動部署\n", encoding="utf-8")
 
         wf_rules = lint_engine.load_rules(KIT / "rules" / "workflow")
         findings = lint_engine.scan_repo(wf_rules, d)
@@ -172,7 +178,7 @@ class ImportBoundaryAndDiffPolicy(unittest.TestCase):
 
         # Previous-line exemption suppresses the violation cleanly
         (d / "AGENTS.md").write_text(
-            "# devflow: allow deploy_policy_mismatch\nmerge 不能觸發部署\n",
+            "# devflow: allow deploy_policy_mismatch\nmerge 會自動部署\n",
             encoding="utf-8",
         )
         self.assertEqual(lint_engine.scan_repo(wf_rules, d), [])
@@ -502,15 +508,15 @@ class ImportBoundaryAndDiffPolicy(unittest.TestCase):
         roles = json.loads((KIT / "roles.json").read_text(encoding="utf-8"))
         pol = policy_lib.load_policy(KIT, roles)
         card = "## 目標\nx\n\n## 本卡完成\nok\n\n## 驗收\nAllowed-Scope: web/**\n"
-        rep_clean = preflight_lib.run_preflight(repo, policy=pol, base_ref=base_sha, card_body=card, run_tests=True)
-        self.assertTrue(rep_clean["ok"], rep_clean)
+        rep_clean = preflight_lib.run_preflight(repo, policy=pol, base_ref=base_sha, card_body=card, run_tests=False)
+        self.assertFalse(rep_clean["ok"], rep_clean)  # diagnostic-only, not evidence of passing project gates
         self.assertEqual(rep_clean["checks"].get("static_rules"), "ok")
 
         # Now add a forbidden require.resolve import in web/ok.js -> preflight fails closed
         (repo / "web" / "ok.js").write_text('const db = require.resolve("infra/db");\n', encoding="utf-8")
         subprocess.run(["git", "-C", str(repo), "add", "web/ok.js"], check=True)
         subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "bad import"], check=True)
-        rep_bad = preflight_lib.run_preflight(repo, policy=pol, base_ref=base_sha, card_body=card, run_tests=True)
+        rep_bad = preflight_lib.run_preflight(repo, policy=pol, base_ref=base_sha, card_body=card, run_tests=False)
         self.assertFalse(rep_bad["ok"], rep_bad)
         self.assertEqual(rep_bad["checks"].get("static_rules"), "fail")
         self.assertTrue(any("no-infra" in f and "web/ok.js" in f for f in rep_bad["findings"]), rep_bad["findings"])
@@ -548,8 +554,8 @@ class ImportBoundaryAndDiffPolicy(unittest.TestCase):
         (repo / "web" / "ok.js").write_text('const db = require.resolve("infra/db");\n', encoding="utf-8")
         subprocess.run(["git", "-C", str(repo), "add", "web/ok.js"], check=True)
         subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "baselined line"], check=True)
-        rep_base = preflight_lib.run_preflight(repo, policy=pol, base_ref=base_2, card_body=card, run_tests=True)
-        self.assertTrue(rep_base["ok"], rep_base)
+        rep_base = preflight_lib.run_preflight(repo, policy=pol, base_ref=base_2, card_body=card, run_tests=False)
+        self.assertFalse(rep_base["ok"], rep_base)
         self.assertEqual(rep_base["checks"].get("static_rules"), "ok")
 
         (repo / "web" / "ok.js").write_text(
@@ -558,7 +564,7 @@ class ImportBoundaryAndDiffPolicy(unittest.TestCase):
         )
         subprocess.run(["git", "-C", str(repo), "add", "web/ok.js"], check=True)
         subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "new violation"], check=True)
-        rep_new = preflight_lib.run_preflight(repo, policy=pol, base_ref=base_2, card_body=card, run_tests=True)
+        rep_new = preflight_lib.run_preflight(repo, policy=pol, base_ref=base_2, card_body=card, run_tests=False)
         self.assertFalse(rep_new["ok"], rep_new)
         self.assertEqual(rep_new["checks"].get("static_rules"), "fail")
         self.assertTrue(any("no-infra" in f and "web/ok.js:2" in f for f in rep_new["findings"]), rep_new["findings"])
@@ -575,8 +581,8 @@ class ImportBoundaryAndDiffPolicy(unittest.TestCase):
         (repo / "web" / "ok.js").write_text('const db = require.resolve("infra/db");\n', encoding="utf-8")
         subprocess.run(["git", "-C", str(repo), "add", "web/ok.js"], check=True)
         subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "baselined line under rules/"], check=True)
-        rep_canon = preflight_lib.run_preflight(repo, policy=pol, base_ref=base_3, card_body=card, run_tests=True)
-        self.assertTrue(rep_canon["ok"], rep_canon)
+        rep_canon = preflight_lib.run_preflight(repo, policy=pol, base_ref=base_3, card_body=card, run_tests=False)
+        self.assertFalse(rep_canon["ok"], rep_canon)
         self.assertEqual(rep_canon["checks"].get("static_rules"), "ok")
 
         (repo / "web" / "ok.js").write_text(
@@ -585,7 +591,7 @@ class ImportBoundaryAndDiffPolicy(unittest.TestCase):
         )
         subprocess.run(["git", "-C", str(repo), "add", "web/ok.js"], check=True)
         subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "new violation under rules/"], check=True)
-        rep_canon_new = preflight_lib.run_preflight(repo, policy=pol, base_ref=base_3, card_body=card, run_tests=True)
+        rep_canon_new = preflight_lib.run_preflight(repo, policy=pol, base_ref=base_3, card_body=card, run_tests=False)
         self.assertFalse(rep_canon_new["ok"], rep_canon_new)
         self.assertEqual(rep_canon_new["checks"].get("static_rules"), "fail")
         self.assertTrue(any("no-infra" in f and "web/ok.js:2" in f for f in rep_canon_new["findings"]), rep_canon_new["findings"])
@@ -638,8 +644,8 @@ class ImportBoundaryAndDiffPolicy(unittest.TestCase):
         roles = json.loads((KIT / "roles.json").read_text(encoding="utf-8"))
         pol = policy_lib.load_policy(KIT, roles)
         card = "## 目標\nx\n\n## 本卡完成\nok\n\n## 驗收\nAllowed-Scope: app/**\n"
-        rep = preflight_lib.run_preflight(repo, policy=pol, base_ref=base_sha, card_body=card, run_tests=True)
-        self.assertTrue(rep["ok"], rep)
+        rep = preflight_lib.run_preflight(repo, policy=pol, base_ref=base_sha, card_body=card, run_tests=False)
+        self.assertFalse(rep["ok"], rep)
         self.assertEqual(rep["checks"].get("static_rules"), "ok")
 
     def test_regex_multiple_lines_and_exempt_lines_sorted_and_preflight(self) -> None:
@@ -704,7 +710,7 @@ class ImportBoundaryAndDiffPolicy(unittest.TestCase):
         roles = json.loads((KIT / "roles.json").read_text(encoding="utf-8"))
         pol = policy_lib.load_policy(KIT, roles)
         card = "## 目標\nx\n\n## 本卡完成\nok\n\n## 驗收\nAllowed-Scope: app/**\n"
-        rep_fail = preflight_lib.run_preflight(repo, policy=pol, base_ref=base_sha, card_body=card, run_tests=True)
+        rep_fail = preflight_lib.run_preflight(repo, policy=pol, base_ref=base_sha, card_body=card, run_tests=False)
         self.assertFalse(rep_fail["ok"], rep_fail)
         self.assertEqual(rep_fail["checks"].get("static_rules"), "fail")
         self.assertTrue(any("no-sleep-fix" in f and "app/run.py:2" in f for f in rep_fail["findings"]), rep_fail["findings"])

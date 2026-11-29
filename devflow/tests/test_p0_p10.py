@@ -26,6 +26,7 @@ from contextlib import closing, redirect_stdout
 from pathlib import Path
 from types import SimpleNamespace
 
+from local_project import install_project_checks
 from test_judgment import KIT, REPO, Fake, load_devflow
 
 
@@ -33,8 +34,9 @@ class PolicyAndNoHardcode(unittest.TestCase):
     def test_roles_json_has_no_hardcoded_ip_and_bounded_worker_budgets(self) -> None:
         roles = json.loads((KIT / "roles.json").read_text(encoding="utf-8"))
         # No hardcoded public IPv4 in host.ssh
-        ssh = str((roles.get("host") or {}).get("ssh") or "")
-        self.assertIsNone(re.search(r"\b\d{1,3}(?:\.\d{1,3}){3}\b", ssh), f"hardcoded IP in roles.json: {ssh!r}")
+        self.assertEqual((roles.get("host") or {}).get("ssh"), "")
+        self.assertEqual(roles["fallback_providers"], [])
+        self.assertEqual(roles["policy"]["plan_risk_mode"], "needs_input")
         # Worker budgets must be bounded (not null / 400 / 3600)
         wc = roles["worker_config"]
         self.assertLessEqual(int(wc["agent.max_turns"]), 200)
@@ -102,7 +104,6 @@ class ScopeAndPrGoalAlignment(unittest.TestCase):
         for name in ("pr_meta", "decide", "run", "kanban", "resume", "pr_reviews"):
             setattr(self.df, name, getattr(self.f, name))
         self.df.pr_files = lambda repo, n: self.f.files
-        self.df.gh_login = lambda role: {"reviewer": "rev", "builder": "bob"}[role]
         self.df.deploy_readiness = lambda slug: []
 
     def _seed_board_db(self, *, card_body: str, epic_body: str, cr_events: int = 0) -> None:
@@ -208,7 +209,9 @@ class ScopeAndPrGoalAlignment(unittest.TestCase):
         self.assertTrue(rec["needs_human_approval"])
 
         # Dedicated judgment GH dir via env
-        os.environ["DEVFLOW_JUDGMENT_GH_DIR"] = "/opt/data/profiles/judgment/gh"
+        override = self.root / "judgment-identity"
+        override.mkdir()
+        os.environ["DEVFLOW_JUDGMENT_GH_DIR"] = str(override)
         self.addCleanup(os.environ.pop, "DEVFLOW_JUDGMENT_GH_DIR", None)
         gh_calls: list[str | None] = []
         orig_run = self.df.run
@@ -218,6 +221,7 @@ class ScopeAndPrGoalAlignment(unittest.TestCase):
             return orig_run(cmd, gh=gh, **kw)
 
         self.df.run = spy_run
+        self.assertEqual(self.df.judgment_identity(), ("judgment", str(override), True))
         self.df.publish(rec, "ok")
         self.assertEqual(gh_calls[-1], "judgment")
 
@@ -271,12 +275,14 @@ class PreflightCli(unittest.TestCase):
         subprocess.run(["git", "config", "user.name", "Test"], cwd=self.repo, check=True)
         (self.repo / ".devflow").mkdir()
         (self.repo / ".devflow" / "config.env").write_text(
-            "DEVFLOW_MERGE_METHOD=merge\nDEVFLOW_REVIEW_TEST_CMD=python3 -c \"print('fast-ok')\"\n"
+            "DEVFLOW_MERGE_METHOD=merge\n"
             "DEVFLOW_PROTECTED_PATHS=ops/**\n",
             encoding="utf-8",
         )
         (self.repo / "app").mkdir()
         (self.repo / "app" / "tz.py").write_text("TZ = 'UTC'\n", encoding="utf-8")
+        install_project_checks(self.repo, "from zoneinfo import ZoneInfo\nfrom app.tz import TZ\n\n"
+                               "def test_supported_timezone():\n    assert ZoneInfo(TZ).key == TZ\n")
         subprocess.run(["git", "add", "."], cwd=self.repo, check=True)
         subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=self.repo, check=True)
         self.base_sha = subprocess.run(
@@ -288,7 +294,7 @@ class PreflightCli(unittest.TestCase):
         }))
         self.df = load_devflow(self.root)
 
-    def test_preflight_passes_in_scope_and_runs_review_test_cmd(self) -> None:
+    def test_preflight_runs_real_project_gates_and_card_verify(self) -> None:
         (self.repo / "app" / "tz.py").write_text("TZ = 'Asia/Taipei'\n", encoding="utf-8")
         subprocess.run(["git", "add", "app/tz.py"], cwd=self.repo, check=True)
         subprocess.run(["git", "commit", "-q", "-m", "feat: taipei tz"], cwd=self.repo, check=True)
@@ -296,7 +302,7 @@ class PreflightCli(unittest.TestCase):
             self.repo,
             policy=self.df.POLICY,
             base_ref=self.base_sha,
-            card_body="Allowed-Scope: app/tz.py\nOut-of-Scope: ops/**",
+            card_body="Allowed-Scope: app/tz.py\nOut-of-Scope: ops/**\nVerify: python3 -c \"from app.tz import TZ; assert TZ == 'Asia/Taipei'\"",
             epic_id="t_ep01",
             valid_scenarios={"t_ep01/AC-1.S1"},
             pr_title="feat: taipei tz",
@@ -304,8 +310,34 @@ class PreflightCli(unittest.TestCase):
             run_tests=True,
         )
         self.assertTrue(rep["ok"], rep)
-        self.assertEqual(rep["checks"]["review_test"], "ok")
+        for check in ("check.sh", "quality.sh", "test.sh", "verify_1"):
+            self.assertEqual(rep["checks"][check], "ok", rep)
         self.assertFalse(rep["needs_human_approval"])
+        # The same real check must reject a regression, not just report that a command was configured.
+        (self.repo / "app" / "tz.py").write_text("TZ = 'invalid/timezone'\n", encoding="utf-8")
+        subprocess.run(["git", "commit", "-qam", "revert timezone"], cwd=self.repo, check=True)
+        failed = self.df.preflight_lib.run_preflight(
+            self.repo, policy=self.df.POLICY, base_ref=self.base_sha, run_tests=True,
+        )
+        self.assertFalse(failed["ok"], failed)
+        self.assertEqual(failed["checks"]["test.sh"], "fail")
+        result = next(t for t in failed["tests"] if t["name"] == "test.sh")
+        self.assertNotEqual(result["returncode"], 0)
+
+    def test_preflight_cannot_pass_without_a_trusted_image_or_with_dirty_input(self) -> None:
+        image = os.environ.pop("DEVFLOW_PREFLIGHT_IMAGE", None)
+        if image is not None:
+            self.addCleanup(os.environ.__setitem__, "DEVFLOW_PREFLIGHT_IMAGE", image)
+        rep = self.df.preflight_lib.run_preflight(self.repo, policy=self.df.POLICY, base_ref=self.base_sha)
+        self.assertFalse(rep["ok"], rep)
+        self.assertTrue(any("DEVFLOW_PREFLIGHT_IMAGE" in msg for msg in rep["findings"]), rep)
+        diagnostic = self.df.preflight_lib.run_preflight(self.repo, policy=self.df.POLICY, base_ref=self.base_sha, run_tests=False)
+        self.assertFalse(diagnostic["ok"], diagnostic)
+        self.assertTrue(all(diagnostic["checks"][k] == "skipped" for k in ("quality.sh", "test.sh", "check.sh")))
+        (self.repo / "app" / "tz.py").write_text("TZ = 'Europe/Paris'\n")
+        dirty = self.df.preflight_lib.run_preflight(self.repo, policy=self.df.POLICY, base_ref=self.base_sha)
+        self.assertFalse(dirty["ok"], dirty)
+        self.assertTrue(any("未提交" in msg for msg in dirty["findings"]), dirty)
 
     def test_preflight_catches_out_of_scope_protected_hash_missing_lesson_and_bad_covers(self) -> None:
         (self.repo / "ops").mkdir()
@@ -331,12 +363,7 @@ class PreflightCli(unittest.TestCase):
         self.assertTrue(any("與本卡 EPIC" in f for f in rep["findings"]))
 
     def test_preflight_real_git_rename_of_protected_file_cannot_bypass_scope_or_protection(self) -> None:
-        (self.repo / ".devflow" / "check.py").write_text("print('gate')\n", encoding="utf-8")
-        subprocess.run(["git", "add", ".devflow/check.py"], cwd=self.repo, check=True)
-        subprocess.run(["git", "commit", "-q", "-m", "add check.py"], cwd=self.repo, check=True)
-        base = subprocess.run(
-            ["git", "rev-parse", "HEAD"], cwd=self.repo, text=True, capture_output=True, check=True
-        ).stdout.strip()
+        base = self.base_sha
         subprocess.run(["git", "mv", ".devflow/check.py", "app/check.py"], cwd=self.repo, check=True)
         subprocess.run(["git", "commit", "-q", "-m", "refactor: move check.py"], cwd=self.repo, check=True)
 
@@ -381,7 +408,7 @@ class PreflightCli(unittest.TestCase):
         subprocess.run(["git", "add", "assets/logo.png"], cwd=self.repo, check=True)
         subprocess.run(["git", "commit", "-q", "-m", "chore: update logo"], cwd=self.repo, check=True)
         rep1 = self.df.preflight_lib.run_preflight(
-            self.repo, policy=self.df.POLICY, base_ref=base, run_tests=False,
+            self.repo, policy=self.df.POLICY, base_ref=base, run_tests=True,
         )
         self.assertTrue(rep1["ok"], rep1)
         self.assertEqual(rep1["protected_changes"], [])
@@ -391,7 +418,7 @@ class PreflightCli(unittest.TestCase):
         subprocess.run(["git", "add", "ops/cert.der"], cwd=self.repo, check=True)
         subprocess.run(["git", "commit", "-q", "-m", "chore: update protected binary"], cwd=self.repo, check=True)
         rep2 = self.df.preflight_lib.run_preflight(
-            self.repo, policy=self.df.POLICY, base_ref=base, run_tests=False,
+            self.repo, policy=self.df.POLICY, base_ref=base, run_tests=True,
         )
         self.assertTrue(rep2["ok"], rep2)
         self.assertTrue(rep2["needs_human_approval"])
@@ -645,7 +672,7 @@ class StandardDeliveryAndStability(unittest.TestCase):
     def test_sync_standard_enforces_canonical_delivery_and_preflight_blocks_custom_drift(self) -> None:
         (self.repo / ".devflow").mkdir()
         (self.repo / ".devflow" / "config.env").write_text(
-            "DEVFLOW_APP=b\nDEVFLOW_PORT=18101\nDEVFLOW_DEPLOY=true\nDEVFLOW_DEPLOY_MANUAL_ONLY=true\n",
+            "DEVFLOW_APP=b\nDEVFLOW_PORT=18101\nDEVFLOW_DEPLOY=true\n",
             encoding="utf-8",
         )
         res = self.df.standard_lib.sync_standard_files(
@@ -697,11 +724,14 @@ class StandardDeliveryAndStability(unittest.TestCase):
     def test_default_policy_disables_async_meta_loops_and_allows_ship_only_epic(self) -> None:
         self.assertFalse(self.df.AUTO_PLAN_ADVISOR)
         self.assertFalse(self.df.AUTO_FLOW_ADJ)
-        # Ship-only EPIC without synthetic Given/When/Then scenarios passes plan_rules when ACs are defined & covered
+        # Delivery-only work must still specify executable acceptance for each automated criterion.
         cards = {
             "t_ep01": {"id": "t_ep01", "title": "[EPIC] 出貨部署", "status": "todo", "assignee": "orchestrator",
                        "workspace_kind": "dir", "parents": ["t_sh01"], "children": [], "goal_mode": False,
-                       "body": "## 目標\n合併並部署 PR #16\n## 驗收\n- AC-1 [cli] 合併進 main\n- AC-2 [api] 部署健康\n"},
+                       "body": "## 目標\n合併並部署 PR #16\n## 驗收\n- AC-1 [cli] 合併進 main\n"
+                               "  - S1 git 預設分支含變更\n    - Given 已核准 PR\n    - When 完成合併\n    - Then 分支含變更\n"
+                               "- AC-2 [api] 部署健康\n  - S1 回讀版本\n    - Given 啟動服務\n"
+                               "    - When 查版本\n    - Then 回應正確版本\n"},
             "t_sh01": {"id": "t_sh01", "title": "[SHIP] 出貨 PR #16", "status": "ready", "assignee": "devops",
                        "workspace_kind": "dir", "parents": [], "children": ["t_ep01"], "goal_mode": False,
                        "body": "## 目標\n合併並部署\n## 驗收\n覆蓋：AC-1, AC-2\nEPIC: t_ep01\n"},
@@ -724,6 +754,8 @@ class StandardDeliveryAndStability(unittest.TestCase):
         self.df.deploy_readiness = lambda slug: []
 
         # 1. Deleting the only touched canonical file must fail closed (never silently pass)
+        (self.repo / ".devflow").mkdir(exist_ok=True)
+        (self.repo / ".devflow" / "config.env").write_text("DEVFLOW_DEPLOY=true\n")
         f.files = [{"filename": ".devflow/deploy.sh", "status": "removed", "patch": ""}]
         self.df.branch_file = lambda repo, ref, path: (_ for _ in ()).throw(AssertionError("should not fetch removed file"))
         pr_del = {**f.pr, "number": 11, "headRefOid": "d" * 40, "url": f"https://github.com/{REPO}/pull/11", "fingerprint": "fp-del"}
@@ -775,84 +807,8 @@ class StandardDeliveryAndStability(unittest.TestCase):
         # Must not raise
         self.df.unsubscribe_idempotent("b", "t_1", "local", "chat1", "thr1")
 
-    def test_deploy_sh_pre_cutover_seed_filters_by_app_service_not_sidecar_or_db(self) -> None:
-        work = Path(tempfile.mkdtemp(prefix="devflow-deploy-seed-"))
-        self.addCleanup(shutil.rmtree, work, ignore_errors=True)
-        (work / ".devflow").mkdir()
-        (work / "deploy").mkdir()
-        shutil.copy2(KIT / "templates" / "repo" / ".devflow" / "deploy.sh", work / ".devflow" / "deploy.sh")
-        (work / ".devflow" / "config.env").write_text(
-            "DEVFLOW_APP=probe\nDEVFLOW_SERVICE=web\nDEVFLOW_PORT=18991\nDEVFLOW_APP_PORT=8080\nDEVFLOW_HEALTH_PATH=/health\n",
-            encoding="utf-8",
-        )
-        (work / "deploy" / "compose.yml").write_text("services:\n  web:\n    image: ${DEVFLOW_IMAGE}\n", encoding="utf-8")
-        for name, body in (
-            ("deploy-build.sh", "#!/usr/bin/env bash\nexit 0\n"),
-            ("capture.sh", "#!/usr/bin/env bash\nexit 0\n"),
-            ("verify.sh", "#!/usr/bin/env bash\nexit 1\n"),
-        ):
-            p = work / ".devflow" / name
-            p.write_text(body, encoding="utf-8")
-            p.chmod(0o755)
-        bin_dir = work / "bin"
-        bin_dir.mkdir()
-        calls_file = work / "calls.jsonl"
-        (bin_dir / "curl").write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
-        (bin_dir / "curl").chmod(0o755)
-        (bin_dir / "docker").write_text(
-            """#!/usr/bin/env python3
-import json, os, sys
-from pathlib import Path
-args = sys.argv[1:]
-calls = Path(os.environ["MOCK_CALLS"])
-with calls.open("a") as fh:
-    fh.write(json.dumps({"args": args, "sha": os.environ.get("DEVFLOW_SOURCE_SHA", "")}) + "\\n")
-if args[:2] == ["image", "inspect"]:
-    sys.exit(0 if Path(os.environ["MOCK_TAGGED"]).exists() else 1)
-if args[:1] == ["ps"]:
-    filters = [args[i + 1] for i, a in enumerate(args) if a == "--filter" and i + 1 < len(args)]
-    if "label=com.docker.compose.service=web" in filters:
-        print("cid-web-111111111111")
-    else:
-        print("cid-db-999999999999")
-        print("cid-web-111111111111")
-    sys.exit(0)
-if args[:1] == ["inspect"]:
-    cid = args[-1]
-    fmt = args[args.index("--format") + 1] if "--format" in args else ""
-    if cid == "cid-web-111111111111":
-        print("sha256:web-old-img" if fmt == "{{.Image}}" else "old-web-sha-1111111111111111111111111111")
-    else:
-        print("sha256:db-img" if fmt == "{{.Image}}" else "old-db-sha-99999999999999999999999999999")
-    sys.exit(0)
-if args[:1] == ["tag"]:
-    Path(os.environ["MOCK_TAGGED"]).write_text(args[1])
-    sys.exit(0)
-sys.exit(0)
-""",
-            encoding="utf-8",
-        )
-        (bin_dir / "docker").chmod(0o755)
-        home = work / "home"
-        home.mkdir()
-        env = {
-            **os.environ,
-            "HOME": str(home),
-            "PATH": f"{bin_dir}:{os.environ['PATH']}",
-            "GITHUB_SHA": "new-sha-22222222222222222222222222222222",
-            "MOCK_CALLS": str(calls_file),
-            "MOCK_TAGGED": str(work / "tagged"),
-        }
-        proc = subprocess.run(["bash", ".devflow/deploy.sh"], cwd=work, env=env, text=True, capture_output=True)
-        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
-        records = [json.loads(line) for line in calls_file.read_text().splitlines()]
-        tag_calls = [r["args"] for r in records if r["args"][:1] == ["tag"]]
-        self.assertEqual(tag_calls, [["tag", "sha256:web-old-img", "devflow/probe:live"]])
-        rollback_ups = [r for r in records if r["args"][:1] == ["compose"] and "--no-build" in r["args"]]
-        self.assertTrue(rollback_ups, records)
-        self.assertEqual(rollback_ups[0]["sha"], "old-web-sha-1111111111111111111111111111")
 
-    def test_judgment_uses_exact_head_config_for_manual_only_switches_and_invalidates_stale_and_template_caches(self) -> None:
+    def test_dispatch_only_workflow_and_template_drift_invalidate_judgment(self) -> None:
         f = Fake(self.df)
         for name in ("pr_meta", "decide", "run", "kanban", "resume", "pr_reviews"):
             setattr(self.df, name, getattr(f, name))
@@ -860,18 +816,18 @@ sys.exit(0)
         self.df.gh_login = lambda role: {"reviewer": "rev", "builder": "bob"}[role]
         self.df.deploy_readiness = lambda slug: []
 
-        # 1. Main has manual_only=false; PR turns DEVFLOW_DEPLOY_MANUAL_ONLY=true and switches deploy.yml to workflow_dispatch
+        # An enabled deployment can use the canonical workflow only.
         (self.repo / ".devflow").mkdir(exist_ok=True)
         (self.repo / ".devflow" / "config.env").write_text("DEVFLOW_APP=b\nDEVFLOW_DEPLOY=true\n", encoding="utf-8")
-        wf_manual = self.df.standard_lib.render_standard_file(
-            self.df.TEMPLATE, ".github/workflows/deploy.yml", repo_cfg={"DEVFLOW_DEPLOY_MANUAL_ONLY": "true"}
-        )
+        wf_manual = self.df.standard_lib.render_standard_file(self.df.TEMPLATE, ".github/workflows/deploy.yml")
         f.files = [
-            {"filename": ".devflow/config.env", "status": "modified", "patch": "+DEVFLOW_DEPLOY_MANUAL_ONLY=true"},
+            {"filename": ".devflow/config.env", "status": "modified", "patch": "+DEVFLOW_APP=b"},
             {"filename": ".github/workflows/deploy.yml", "status": "modified", "patch": "-push:"},
         ]
         head_files = {
-            ".devflow/config.env": "DEVFLOW_APP=b\nDEVFLOW_DEPLOY=true\nDEVFLOW_DEPLOY_MANUAL_ONLY=true\n",
+            **{p: self.df.standard_lib.render_standard_file(self.df.TEMPLATE, p)
+               for p in self.df.standard_lib.STANDARD_DEPLOY_FILES},
+            ".devflow/config.env": "DEVFLOW_APP=b\nDEVFLOW_DEPLOY=true\n",
             ".github/workflows/deploy.yml": wf_manual,
         }
         self.df.branch_file = lambda repo, ref, path: head_files.get(path)
@@ -879,21 +835,17 @@ sys.exit(0)
         rec_on = self.df.judgment("b", REPO, 21, pr_on)
         self.assertTrue(rec_on["standard_delivery"]["ok"], rec_on)
 
-        # 2. Main has manual_only=true; PR turns DEVFLOW_DEPLOY_MANUAL_ONLY=false and restores canonical push+workflow_dispatch
-        (self.repo / ".devflow" / "config.env").write_text(
-            "DEVFLOW_APP=b\nDEVFLOW_DEPLOY=true\nDEVFLOW_DEPLOY_MANUAL_ONLY=true\n", encoding="utf-8"
-        )
-        wf_auto = self.df.standard_lib.render_standard_file(
-            self.df.TEMPLATE, ".github/workflows/deploy.yml", repo_cfg={"DEVFLOW_DEPLOY_MANUAL_ONLY": "false"}
-        )
+        # A PR cannot re-introduce push deployment via the workflow or a legacy config value.
         head_files_off = {
-            ".devflow/config.env": "DEVFLOW_APP=b\nDEVFLOW_DEPLOY=true\nDEVFLOW_DEPLOY_MANUAL_ONLY=false\n",
-            ".github/workflows/deploy.yml": wf_auto,
+            **head_files,
+            ".devflow/config.env": "DEVFLOW_DEPLOY=true\nDEVFLOW_DEPLOY_MANUAL_ONLY=false\n",
+            ".github/workflows/deploy.yml": wf_manual.replace("  workflow_dispatch:", "  push:\n  workflow_dispatch:"),
         }
         self.df.branch_file = lambda repo, ref, path: head_files_off.get(path)
         pr_off = {**f.pr, "number": 22, "headRefOid": "2" * 40, "url": f"https://github.com/{REPO}/pull/22", "fingerprint": "fp-off"}
         rec_off = self.df.judgment("b", REPO, 22, pr_off)
-        self.assertTrue(rec_off["standard_delivery"]["ok"], rec_off)
+        self.assertFalse(rec_off["standard_delivery"]["ok"], rec_off)
+        self.assertIn(".github/workflows/deploy.yml", rec_off["standard_delivery"]["drifted"])
 
         # 3. PR cannot self-exempt via DEVFLOW_ALLOW_CUSTOM_DELIVERY=true in head config.env
         f.files = [
@@ -901,7 +853,7 @@ sys.exit(0)
             {"filename": ".devflow/deploy.sh", "status": "modified", "patch": "+exec custom.py"},
         ]
         self.df.branch_file = lambda repo, ref, path: {
-            ".devflow/config.env": "DEVFLOW_APP=b\nDEVFLOW_ALLOW_CUSTOM_DELIVERY=true\n",
+            ".devflow/config.env": "DEVFLOW_APP=b\nDEVFLOW_DEPLOY=true\nDEVFLOW_ALLOW_CUSTOM_DELIVERY=true\n",
             ".devflow/deploy.sh": "#!/usr/bin/env bash\nexec custom.py\n",
         }.get(path)
         pr_bypass = {**f.pr, "number": 23, "headRefOid": "3" * 40, "url": f"https://github.com/{REPO}/pull/23", "fingerprint": "fp-byp"}
@@ -943,41 +895,37 @@ sys.exit(0)
         self.df.gh_login = lambda role: {"reviewer": "rev", "builder": "bob"}[role]
         self.df.deploy_readiness = lambda slug: []
 
-        wf_auto = self.df.standard_lib.render_standard_file(
-            self.df.TEMPLATE, ".github/workflows/deploy.yml", repo_cfg={"DEVFLOW_DEPLOY_MANUAL_ONLY": "false"}
-        )
-        wf_manual = self.df.standard_lib.render_standard_file(
-            self.df.TEMPLATE, ".github/workflows/deploy.yml", repo_cfg={"DEVFLOW_DEPLOY_MANUAL_ONLY": "true"}
-        )
+        wf_manual = self.df.standard_lib.render_standard_file(self.df.TEMPLATE, ".github/workflows/deploy.yml")
+        wf_auto = wf_manual.replace("  workflow_dispatch:", "  push:\n  workflow_dispatch:")
         (self.repo / ".devflow").mkdir(exist_ok=True)
         (self.repo / ".github" / "workflows").mkdir(parents=True, exist_ok=True)
 
-        # 1a. judgment: config-only switch manual_only false -> true with untouched push deploy.yml MUST fail
+        # Editing deploy config must catch a stale push workflow even when the workflow itself is untouched.
         (self.repo / ".devflow" / "config.env").write_text("DEVFLOW_APP=b\nDEVFLOW_DEPLOY=true\n", encoding="utf-8")
         f.files = [{"filename": ".devflow/config.env", "status": "modified", "patch": "+DEVFLOW_DEPLOY_MANUAL_ONLY=true"}]
         self.df.branch_file = lambda repo, ref, path: (
             "DEVFLOW_APP=b\nDEVFLOW_DEPLOY=true\nDEVFLOW_DEPLOY_MANUAL_ONLY=true\n"
             if path == ".devflow/config.env"
-            else wf_auto
+            else wf_auto if path == ".github/workflows/deploy.yml" else self.df.standard_lib.render_standard_file(self.df.TEMPLATE, path)
         )
         pr1 = {**f.pr, "number": 31, "headRefOid": "6" * 40, "url": f"https://github.com/{REPO}/pull/31", "fingerprint": "fp-c1"}
         r1 = self.df.judgment("b", REPO, 31, pr1)
         self.assertFalse(r1["standard_delivery"]["ok"], r1)
         self.assertIn(".github/workflows/deploy.yml", r1["standard_delivery"]["drifted"])
 
-        # 1b. judgment: config-only switch manual_only true -> false with untouched manual-only deploy.yml MUST fail
+        # The same config cannot activate push on a canonical dispatch-only workflow.
         (self.repo / ".devflow" / "config.env").write_text(
             "DEVFLOW_APP=b\nDEVFLOW_DEPLOY=true\nDEVFLOW_DEPLOY_MANUAL_ONLY=true\n", encoding="utf-8"
         )
         self.df.branch_file = lambda repo, ref, path: (
             "DEVFLOW_APP=b\nDEVFLOW_DEPLOY=true\nDEVFLOW_DEPLOY_MANUAL_ONLY=false\n"
             if path == ".devflow/config.env"
-            else wf_manual
+            else self.df.standard_lib.render_standard_file(self.df.TEMPLATE, path)
         )
         pr2 = {**f.pr, "number": 32, "headRefOid": "7" * 40, "url": f"https://github.com/{REPO}/pull/32", "fingerprint": "fp-c2"}
         r2 = self.df.judgment("b", REPO, 32, pr2)
-        self.assertFalse(r2["standard_delivery"]["ok"], r2)
-        self.assertIn(".github/workflows/deploy.yml", r2["standard_delivery"]["drifted"])
+        self.assertTrue(r2["standard_delivery"]["ok"], r2)
+        self.assertIn(".github/workflows/deploy.yml", r2["standard_delivery"]["checked"])
 
         # 1c. judgment: config-only enabling DEVFLOW_DEPLOY=true when deploy.sh/deploy.yml are missing on head MUST fail
         (self.repo / ".devflow" / "config.env").write_text("DEVFLOW_APP=b\nDEVFLOW_DEPLOY=false\n", encoding="utf-8")
@@ -987,11 +935,15 @@ sys.exit(0)
         pr3 = {**f.pr, "number": 33, "headRefOid": "8" * 40, "url": f"https://github.com/{REPO}/pull/33", "fingerprint": "fp-c3"}
         r3 = self.df.judgment("b", REPO, 33, pr3)
         self.assertFalse(r3["standard_delivery"]["ok"], r3)
-        self.assertEqual(set(r3["standard_delivery"]["missing"]), {".devflow/deploy.sh", ".github/workflows/deploy.yml"})
+        self.assertEqual(set(r3["standard_delivery"]["missing"]), {
+            ".devflow/deploy.sh", ".devflow/operate.sh", ".devflow/authorize-environment.py",
+            ".github/workflows/deploy.yml", ".github/workflows/operate.yml",
+        })
 
         # 2. preflight: config-only switch manual_only=true with untouched push deploy.yml MUST fail
         (self.repo / ".devflow" / "config.env").write_text("DEVFLOW_APP=b\nDEVFLOW_DEPLOY=true\n", encoding="utf-8")
         (self.repo / ".github" / "workflows" / "deploy.yml").write_text(wf_auto, encoding="utf-8")
+        shutil.copy2(self.df.TEMPLATE / ".github/workflows/operate.yml", self.repo / ".github/workflows/operate.yml")
         subprocess.run(["git", "add", "."], cwd=self.repo, check=True)
         subprocess.run(["git", "commit", "-q", "-m", "base auto deploy"], cwd=self.repo, check=True)
         base = subprocess.run(
@@ -1009,86 +961,6 @@ sys.exit(0)
         self.assertEqual(pf["checks"]["standard_delivery"], "fail")
         self.assertIn(".github/workflows/deploy.yml", pf["standard_delivery"]["drifted"])
 
-    def test_deploy_sh_rollback_from_pre_upgrade_snapshot_never_inherits_failed_candidate_sha(self) -> None:
-        for mode in ("pre_upgrade_with_label", "pre_upgrade_no_label", "new_format_with_source_sha"):
-            with self.subTest(mode=mode):
-                work = Path(tempfile.mkdtemp(prefix=f"devflow-rb-{mode}-"))
-                self.addCleanup(shutil.rmtree, work, ignore_errors=True)
-                (work / ".devflow").mkdir()
-                (work / "deploy").mkdir()
-                shutil.copy2(KIT / "templates" / "repo" / ".devflow" / "deploy.sh", work / ".devflow" / "deploy.sh")
-                (work / ".devflow" / "config.env").write_text(
-                    "DEVFLOW_APP=rbprobe\nDEVFLOW_SERVICE=app\nDEVFLOW_PORT=18992\nDEVFLOW_APP_PORT=8080\nDEVFLOW_HEALTH_PATH=/health\n",
-                    encoding="utf-8",
-                )
-                (work / "deploy" / "compose.yml").write_text("services:\n  app:\n    image: ${DEVFLOW_IMAGE}\n", encoding="utf-8")
-                post_log = work / "post.log"
-                for name, body in (
-                    ("deploy-build.sh", "#!/usr/bin/env bash\nexit 0\n"),
-                    ("capture.sh", "#!/usr/bin/env bash\nexit 0\n"),
-                    ("verify.sh", "#!/usr/bin/env bash\nexit 1\n"),
-                    ("deploy-post.sh", f'#!/usr/bin/env bash\nprintf "%s|%s\\n" "$DEVFLOW_DEPLOY_PHASE" "$DEVFLOW_SOURCE_SHA" >> "{post_log}"\n'),
-                ):
-                    p = work / ".devflow" / name
-                    p.write_text(body, encoding="utf-8")
-                    p.chmod(0o755)
-                home = work / "home"
-                live_dir = home / ".devflow-live" / "rbprobe.d" / "old-snap"
-                live_dir.mkdir(parents=True)
-                shutil.copy2(work / "deploy" / "compose.yml", live_dir / "compose.yml")
-                shutil.copy2(work / ".devflow" / "config.env", live_dir / "config.env")
-                (live_dir / ".env").write_text("", encoding="utf-8")
-                (live_dir / "image").write_text("sha256:" + ("1" * 64) + "\n", encoding="utf-8")
-                if mode == "new_format_with_source_sha":
-                    (live_dir / "source_sha").write_text("saved-old-sha-" + ("0" * 26) + "\n", encoding="utf-8")
-                (home / ".devflow-live" / "rbprobe").symlink_to(live_dir)
-
-                bin_dir = work / "bin"
-                bin_dir.mkdir()
-                calls_file = work / "calls.jsonl"
-                (bin_dir / "curl").write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
-                (bin_dir / "curl").chmod(0o755)
-                label_sha = "label-old-sha-" + ("9" * 26) if mode == "pre_upgrade_with_label" else ""
-                (bin_dir / "docker").write_text(
-                    f"""#!/usr/bin/env python3
-import json, os, sys
-from pathlib import Path
-args = sys.argv[1:]
-with Path({str(calls_file)!r}).open("a") as fh:
-    fh.write(json.dumps({{"args": args, "sha": os.environ.get("DEVFLOW_SOURCE_SHA", "")}}) + "\\n")
-if args[:2] == ["image", "inspect"]:
-    if "--format" in args:
-        fmt = args[args.index("--format") + 1]
-        if "org.opencontainers.image.revision" in fmt:
-            print({label_sha!r} if {bool(label_sha)!r} else "<no value>")
-        else:
-            print("<no value>")
-    sys.exit(0)
-sys.exit(0)
-""",
-                    encoding="utf-8",
-                )
-                (bin_dir / "docker").chmod(0o755)
-                failed_sha = "failed-cand-sha-" + ("f" * 24)
-                env = {
-                    **os.environ,
-                    "HOME": str(home),
-                    "PATH": f"{bin_dir}:{os.environ['PATH']}",
-                    "GITHUB_SHA": failed_sha,
-                }
-                proc = subprocess.run(["bash", ".devflow/deploy.sh"], cwd=work, env=env, text=True, capture_output=True)
-                self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
-                records = [json.loads(line) for line in calls_file.read_text().splitlines()]
-                rb_ups = [r for r in records if r["args"][:1] == ["compose"] and "--no-build" in r["args"]]
-                self.assertTrue(rb_ups, records)
-                expected_sha = (
-                    "saved-old-sha-" + ("0" * 26)
-                    if mode == "new_format_with_source_sha"
-                    else (label_sha if mode == "pre_upgrade_with_label" else "")
-                )
-                self.assertEqual(rb_ups[0]["sha"], expected_sha)
-                self.assertNotEqual(rb_ups[0]["sha"], failed_sha)
-                self.assertEqual(post_log.read_text().strip(), f"rollback|{expected_sha}")
 
     def test_devflow_deploy_false_case_variants_match_between_standard_validation_and_deploy_sh(self) -> None:
         for cfg_line in ("false", "False", "FALSE", '" false "', "' FALSE '"):
@@ -1105,20 +977,15 @@ sys.exit(0)
                 (work / ".devflow" / "config.env").write_text(
                     f"DEVFLOW_APP=offprobe\nDEVFLOW_DEPLOY={cfg_line}\n", encoding="utf-8"
                 )
-                bin_dir = work / "bin"
-                bin_dir.mkdir()
-                (bin_dir / "docker").write_text("#!/usr/bin/env bash\necho DOCKER_CALLED >&2; exit 99\n", encoding="utf-8")
-                (bin_dir / "docker").chmod(0o755)
                 proc = subprocess.run(
                     ["bash", ".devflow/deploy.sh"],
                     cwd=work,
-                    env={**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}"},
+                    env={**os.environ, "DOCKER_HOST": f"unix://{work}/no-daemon.sock"},
                     text=True,
                     capture_output=True,
                 )
-                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
-                self.assertIn("skip deploy", proc.stdout)
-                self.assertNotIn("DOCKER_CALLED", proc.stderr)
+                self.assertNotEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                self.assertFalse((work / ".devflow/evidence/deployment.json").exists())
 
     def test_transient_fetch_failure_end_to_end_across_gate_check_pr_merge_and_tick(self) -> None:
         import io
@@ -1129,10 +996,11 @@ sys.exit(0)
         for name in ("pr_meta", "decide", "run", "kanban", "resume", "pr_reviews"):
             setattr(self.df, name, getattr(f, name))
         self.df.pr_files = lambda repo, n: f.files
-        self.df.gh_login = lambda role: {"reviewer": "rev", "builder": "bob"}[role]
         self.df.deploy_readiness = lambda slug: []
 
         # 1. No prior judgment + API 503: gate, cmd_check_pr, cmd_ship_merge, tick_prs all fail closed cleanly
+        (self.repo / ".devflow").mkdir(exist_ok=True)
+        (self.repo / ".devflow" / "config.env").write_text("DEVFLOW_DEPLOY=true\n")
         f.pr = {
             **f.pr,
             "number": 41,

@@ -43,11 +43,11 @@ class AcceptanceCase(unittest.TestCase):
                            env={**self.env, **env}, capture_output=True, text=True)
         return p.returncode, p.stdout + p.stderr
 
-    def events(self, sid: str, statuses: tuple[str, ...], runner: str = "shell", smoke: bool = False,
+    def events(self, sid: str, statuses: tuple[str, ...], runner: str = "shell",
                error: str = "boom", phases: tuple[str, ...] = PHASES) -> None:
         with (self.ev / "scenario-events.jsonl").open("a") as f:
             for phase, status in zip(phases, statuses):
-                f.write(json.dumps({"id": sid, "runner": runner, "smoke": smoke, "phase": phase,
+                f.write(json.dumps({"id": sid, "runner": runner, "phase": phase,
                                     "title": f"{phase} text", "status": status,
                                     "error": error if status == "failed" else ""}) + "\n")
 
@@ -74,12 +74,12 @@ class Event(AcceptanceCase):
 
     def test_event_appends_one_json_line(self) -> None:
         code, out = self.run_acc("event", "--id", "t_ab12/AC-1.S1", "--runner", "shell", "--phase", "given",
-                                 "--title", "清單為空", "--status", "failed", "--smoke", "--error", "x" * 3000)
+                                 "--title", "清單為空", "--status", "failed", "--error", "x" * 3000)
         self.assertEqual(code, 0, out)
         [line] = (self.ev / "scenario-events.jsonl").read_text(encoding="utf-8").splitlines()
         ev = json.loads(line)
-        self.assertEqual((ev["id"], ev["runner"], ev["phase"], ev["title"], ev["status"], ev["smoke"]),
-                         ("t_ab12/AC-1.S1", "shell", "given", "清單為空", "failed", True))
+        self.assertEqual((ev["id"], ev["runner"], ev["phase"], ev["title"], ev["status"]),
+                         ("t_ab12/AC-1.S1", "shell", "given", "清單為空", "failed"))
         self.assertEqual(len(ev["error"]), 2000)
 
     def test_event_rejects_bad_id_and_status(self) -> None:
@@ -95,7 +95,7 @@ class Event(AcceptanceCase):
 class Build(AcceptanceCase):
 
     def test_identity_comes_from_env_and_scenario_passes(self) -> None:
-        self.events("t_ab12/AC-1.S1", ("passed", "passed", "passed"), smoke=True)
+        self.events("t_ab12/AC-1.S1", ("passed", "passed", "passed"))
         (self.ev / "logs").mkdir()
         (self.ev / "logs" / "t_ab12__AC-1.S1.when.txt").write_text("ok\n")
         report = self.build("--health", "passed")
@@ -106,10 +106,10 @@ class Build(AcceptanceCase):
             "repo": "o/app", "head_sha": "a" * 40, "run_id": "123", "run_attempt": "2",
             "workflow_ref": "o/app/.github/workflows/ci.yml@refs/pull/7/merge", "image_id": ""})
         s = self.scenario(report, "t_ab12/AC-1.S1")
-        self.assertEqual((s["status"], s["failed_phase"], s["runner"], s["smoke"]), ("passed", None, "shell", True))
+        self.assertEqual((s["status"], s["failed_phase"], s["runner"]), ("passed", None, "shell"))
         self.assertEqual([st["title"] for st in s["steps"]], ["given text", "when text", "then text"])
         self.assertEqual(s["evidence"], ["logs/t_ab12__AC-1.S1.when.txt"])
-        self.assertIn("t_ab12/AC-1.S1 @smoke | passed", (self.ev / "acceptance-matrix.md").read_text())
+        self.assertIn("t_ab12/AC-1.S1 | passed", (self.ev / "acceptance-matrix.md").read_text())
         self.assertTrue((self.ev / "sources" / "verify.sh").is_file())
         self.assertTrue((self.ev / "sources" / "ui" / "ac.spec.ts").is_file())
 
@@ -128,16 +128,16 @@ class Build(AcceptanceCase):
         self.assertEqual(s["steps"][1]["error"], "exit 1: wrong total")
 
     def test_playwright_skipped_and_outside_failures(self) -> None:
-        self.events("t_ab12/AC-1.S1", ("passed", "passed", "passed"), runner="playwright", smoke=True)
+        self.events("t_ab12/AC-1.S1", ("passed", "passed", "passed"), runner="playwright")
         self.events("t_ab12/AC-1.S2", ("passed",), runner="playwright")
-        self.playwright(("t_ab12/AC-1.S1 新增後仍存在 @smoke", "expected", "passed"),
+        self.playwright(("t_ab12/AC-1.S1 新增後仍存在", "expected", "passed"),
                         ("t_ab12/AC-1.S2 空白被拒", "unexpected", "timedOut"),
                         ("t_ab12/AC-1.S3 之後再做", "skipped", "skipped"),
                         ("t_ab12/AC-1.S4 fixture 壞了", "unexpected", "failed"))
         report = self.build("--playwright-exit", "1")
         by = {s["id"]: s for s in report["scenarios"]}
         self.assertEqual(by["t_ab12/AC-1.S1"]["status"], "passed")
-        self.assertTrue(by["t_ab12/AC-1.S1"]["smoke"])
+        self.assertEqual(by["t_ab12/AC-1.S1"]["runner"], "playwright")
         self.assertEqual((by["t_ab12/AC-1.S2"]["status"], by["t_ab12/AC-1.S2"]["failed_phase"]), ("failed", "outside"))
         self.assertEqual(by["t_ab12/AC-1.S2"]["error"], "Timeout 30000ms")
         self.assertEqual([st["status"] for st in by["t_ab12/AC-1.S2"]["steps"]], ["passed", "not-run", "not-run"])
@@ -169,6 +169,14 @@ class Build(AcceptanceCase):
 
 
 class Gate(AcceptanceCase):
+
+    def test_no_scenarios_never_proves_acceptance(self) -> None:
+        for kind in ("pr", "integration", "push"):
+            with self.subTest(kind=kind):
+                self.build("--kind", kind, "--health", "passed")
+                code, out = self.run_acc("gate")
+                self.assertEqual(code, 1, out)
+                self.assertIn("no acceptance scenarios ran", out)
 
     def test_all_passed_and_covered(self) -> None:
         self.events("t_ab12/AC-1.S1", ("passed", "passed", "passed"))
@@ -239,6 +247,23 @@ class ClassifyBase(AcceptanceCase):
         code, out = self.run_acc("classify-base", "--base-sha", self.BASE, PR_BODY=body)
         return code, out, json.loads((self.ev / "acceptance-base.json").read_text())
 
+    def test_playwright_red_requires_agreeing_phase_result_and_exit(self) -> None:
+        sid = "t_ab12/AC-1.S1"
+        self.events(sid, ("passed", "failed"), runner="playwright")
+        for tests, exit_code, verdict in (
+                ([], 0, "INVALID"),
+                ([(sid, "expected", "passed")], 0, "INVALID"),
+                ([(sid, "expected", "failed")], 1, "INVALID"),
+                ([(sid, "unexpected", "interrupted")], 1, "INVALID"),
+                ([(sid, "unexpected", "failed")], 0, "INVALID"),
+                ([(sid, "unexpected", "failed")], 1, "RED")):
+            with self.subTest(tests=tests, exit_code=exit_code):
+                self.playwright(*tests)
+                self.build("--playwright-exit", str(exit_code))
+                code, out, report = self.classify(f"Covers: {sid}")
+                self.assertEqual(report["results"][0]["verdict"], verdict, out)
+                self.assertEqual(code, 0 if verdict == "RED" else 1, out)
+
     def test_verdicts_without_exemptions_fail(self) -> None:
         self.base_report()
         code, out, res = self.classify(self.COVERS)
@@ -301,7 +326,7 @@ class ShellScenarios(unittest.TestCase):
 ok_given() { echo 2 >"$W/count"; [[ $(cat "$W/count") == 2 ]]; }
 ok_when() { echo "id,amount" >"$W/out.csv"; }
 ok_then() { [[ $(head -1 "$W/out.csv") == id,amount ]]; }
-scenario t_kit/AC-1.S1 "匯出 CSV" ok --given "有 2 筆訂單" --when "執行 export" --then "第一列是 id,amount" --smoke
+scenario t_kit/AC-1.S1 "匯出 CSV" ok --given "有 2 筆訂單" --when "執行 export" --then "第一列是 id,amount"
 red_given() { true; }
 red_when() { false; echo "never"; }
 red_then() { true; }
@@ -317,8 +342,6 @@ scenario t_kit/AC-3.S1 "少函式" nothere --given "g" --when "w" --then "t"
         self.dir = Path(tempfile.mkdtemp(prefix="devflow-verify-"))
         self.addCleanup(shutil.rmtree, self.dir)
         shutil.copytree(TEMPLATE, self.dir / ".devflow", ignore=shutil.ignore_patterns("__pycache__"))
-        cfg = self.dir / ".devflow" / "config.env"
-        cfg.write_text(cfg.read_text().replace("DEVFLOW_SERVICE=app", "DEVFLOW_SERVICE="))
         verify = self.dir / ".devflow" / "verify.sh"
         marker = "# devflow: end of scenarios"
         text = verify.read_text()
@@ -327,7 +350,7 @@ scenario t_kit/AC-3.S1 "少函式" nothere --given "g" --when "w" --then "t"
 
     def verify(self, **env: str) -> tuple[int, str, dict]:
         p = subprocess.run(["bash", ".devflow/verify.sh"], cwd=self.dir, capture_output=True, text=True,
-                           env=clean_env(**{"DEVFLOW_KIND": "pr", **env}))
+                           env=clean_env(**{"DEVFLOW_KIND": "local", **env}))
         report = json.loads((self.dir / ".devflow" / "evidence" / "acceptance.json").read_text())
         return p.returncode, p.stdout + p.stderr, report
 
@@ -336,7 +359,7 @@ scenario t_kit/AC-3.S1 "少函式" nothere --given "g" --when "w" --then "t"
         self.assertEqual(code, 1, out)
         self.assertEqual(report["health"], "none")
         by = {s["id"]: s for s in report["scenarios"]}
-        self.assertEqual((by["t_kit/AC-1.S1"]["status"], by["t_kit/AC-1.S1"]["smoke"]), ("passed", True))
+        self.assertEqual(by["t_kit/AC-1.S1"]["status"], "passed")
         self.assertEqual([st["title"] for st in by["t_kit/AC-1.S1"]["steps"]], ["有 2 筆訂單", "執行 export", "第一列是 id,amount"])
         self.assertEqual((by["t_kit/AC-1.S2"]["status"], by["t_kit/AC-1.S2"]["failed_phase"]), ("failed", "when"))
         self.assertEqual([st["status"] for st in by["t_kit/AC-1.S2"]["steps"]], ["passed", "failed", "not-run"])
@@ -346,14 +369,57 @@ scenario t_kit/AC-3.S1 "少函式" nothere --given "g" --when "w" --then "t"
         self.assertIn("logs/t_kit__AC-1.S2.when.txt", by["t_kit/AC-1.S2"]["evidence"])
 
     def test_filters(self) -> None:
-        code, out, report = self.verify(DEVFLOW_ONLY="t_kit/AC-1")
+        code, out, report = self.verify(DEVFLOW_KIND="local", DEVFLOW_ONLY="t_kit/AC-1")
         self.assertEqual([s["id"] for s in report["scenarios"]], ["t_kit/AC-1.S1", "t_kit/AC-1.S2"])
-        code, out, report = self.verify(DEVFLOW_SMOKE="1")
+        code, out, report = self.verify(DEVFLOW_KIND="repro", DEVFLOW_ONLY="t_kit/AC-1.S1")
         self.assertEqual(code, 0, out)
         self.assertEqual([s["id"] for s in report["scenarios"]], ["t_kit/AC-1.S1"])
-        code, out, report = self.verify(DEVFLOW_ONLY="t_kit/AC-1.S1", PR_BODY="Covers: t_kit/AC-1.S1 t_kit/AC-2.S1\n")
+        code, out, report = self.verify(DEVFLOW_KIND="local", DEVFLOW_ONLY="t_kit/AC-1.S1", PR_BODY="Covers: t_kit/AC-1.S1 t_kit/AC-2.S1\n")
         self.assertEqual(code, 1, out)
         self.assertIn("t_kit/AC-2.S1: listed in `Covers:` but absent", out)
+
+    def test_filtered_ci_and_production_runs_refused_before_scenarios(self) -> None:
+        for kind in ("pr", "integration", "push", "deploy"):
+            with self.subTest(kind=kind):
+                p = subprocess.run(["bash", ".devflow/verify.sh"], cwd=self.dir, capture_output=True,
+                                   env=clean_env(DEVFLOW_KIND=kind, DEVFLOW_ONLY="t_kit/AC-1.S1"))
+                self.assertNotEqual(p.returncode, 0)
+                self.assertFalse((self.dir / ".devflow/evidence/scenario-events.jsonl").exists())
+
+    def test_isolated_cli_integration_binds_real_checkout_without_docker(self) -> None:
+        sid = "t_kit/AC-9.S1"
+        (self.dir / "ticket.txt").write_text(f"Covers: {sid}, {sid}\n")
+        runner = self.dir / ".devflow/verify.sh"
+        runner.write_text((TEMPLATE / "verify.sh").read_text().replace("# devflow: end of scenarios", f"""
+ticket_given() {{ test -s ticket.txt; }}
+ticket_when() {{ PR_BODY=$(cat ticket.txt) python3 .devflow/acceptance.py covers >"$W/ids"; }}
+ticket_then() {{ [[ $(cat "$W/ids") == {sid} ]]; }}
+scenario {sid} "parse ticket" ticket --given "ticket exists" --when "parse covers" --then "one unique ID"
+# devflow: end of scenarios"""))
+        env = {"PATH": os.environ["PATH"], "HOME": str(self.dir), "GIT_CONFIG_NOSYSTEM": "1"}
+
+        def run(*cmd: str, **extra: str) -> subprocess.CompletedProcess:
+            return subprocess.run(cmd, cwd=self.dir, capture_output=True, text=True, env={**env, **extra})
+
+        run("git", "init", "-q").check_returncode()
+        run("git", "add", "ticket.txt", ".devflow").check_returncode()
+        run("git", "-c", "user.name=Kit", "-c", "user.email=kit@localhost", "commit", "-qm", "acceptance").check_returncode()
+        sha = run("git", "rev-parse", "HEAD").stdout.strip()
+        up = run("bash", ".devflow/up.sh")
+        self.assertEqual(up.returncode, 0, up.stderr)
+        # No Dockerfile and no service: there must be no URL or image to borrow from deployment.
+        self.assertEqual(dict(line.split("=", 1) for line in up.stdout.splitlines()),
+                         dict.fromkeys(("DEVFLOW_IMAGE", "DEVFLOW_BASE_URL", "DEVFLOW_NET", "DEVFLOW_INNER_URL"), ""))
+        p = run("bash", ".devflow/verify.sh", DEVFLOW_KIND="integration", DEVFLOW_HEAD_SHA=sha)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        report = json.loads((self.dir / ".devflow/evidence/acceptance.json").read_text())
+        self.assertEqual((report["identity"]["head_sha"], report["kind"], report["health"]), (sha, "integration", "none"))
+        [scenario] = report["scenarios"]
+        self.assertEqual((scenario["id"], scenario["status"]), (sid, "passed"))
+        self.assertEqual([s["status"] for s in scenario["steps"]], ["passed"] * 3)
+        self.assertNotEqual(run("bash", ".devflow/verify.sh", DEVFLOW_KIND="integration",
+                                DEVFLOW_HEAD_SHA="0" * 40).returncode, 0)
+        self.assertFalse((self.dir / ".devflow/evidence/acceptance.json").exists())
 
     def test_base_kind_only_reports(self) -> None:
         code, out, report = self.verify(DEVFLOW_KIND="base", DEVFLOW_ONLY="t_kit/AC-1.S2")

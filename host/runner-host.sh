@@ -6,15 +6,21 @@
 # symlinks there), so root never touches it: requests are read and status is written
 # as the data dir's owner; root only registers runners as $RUNNER_USER.
 set -euo pipefail
-. /etc/devflow/host.env   # HERMES_DATA_HOST, RUNNER_USER, RUNNER_TARBALL
+. "$(dirname "$0")/config.sh"
+. /etc/devflow/host.env   # Installed as root by setup-host.sh.
+require_user RUNNER_USER
+require_path HERMES_DATA_HOST
+require_path RUNNER_TARBALL
+[[ -n ${RUNNER_ROOT_REL-} && $RUNNER_ROOT_REL != /* ]] || config_error 'invalid relative kit directory'
+kit_host="$HERMES_DATA_HOST/$RUNNER_ROOT_REL" require_path kit_host
 
-# Relative to the data dir: the owner may not be able to reach it by absolute path (the Hermes
-# runtime's home above it is 0700), so root enters it first and the owner works from there.
-REQ=devflow/runner/requests
-STATUS=devflow/runner/status
+# Enter the data directory first in case its parents are not traversable by the owner.
+REQ=$RUNNER_ROOT_REL/runner/requests
+STATUS=$RUNNER_ROOT_REL/runner/status
 OWNER=$(stat -c %u:%g "$HERMES_DATA_HOST")
 [[ ${OWNER%:*} != 0 ]] || { echo "refusing: $HERMES_DATA_HOST is owned by root" >&2; exit 1; }
 uid=$(id -u "$RUNNER_USER")
+[[ $uid != 0 && $uid != "${OWNER%:*}" ]] || config_error 'runner and data owner must be separate non-root accounts'
 home=$(getent passwd "$RUNNER_USER" | cut -d: -f6)
 
 # The data dir's parents are host-owned, so root may cd into it; everything below it is the
@@ -48,8 +54,11 @@ for name in sorted(os.listdir(d)) if os.path.isdir(d) else []:
         os.unlink(p)
     except OSError:
         continue
-    if (fields and re.fullmatch(r"[A-Za-z0-9._-]+__[A-Za-z0-9._-]+", key)
-            and all(isinstance(x, str) and x and not re.search(r"\s", x) for x in fields)):
+    if (fields and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]*__[A-Za-z0-9_.-]+", key)
+            and isinstance(fields[1], str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9_.-]+", fields[1])
+            and fields[1].split("/")[1] not in {".", ".."}
+            and all(isinstance(x, str) and x and not x.startswith("-") and not re.search(r"[\s\x00-\x1f\x7f]", x)
+                    for x in fields[2:])):
         print(*fields)
 PY
 }
@@ -71,22 +80,25 @@ PY
 
 register() { # key repo token labels
   local key=$1 repo=$2 token=$3 labels=$4 dir="$home/runners/$1"
-  as_user mkdir -p "$dir"
-  [[ -x "$dir/config.sh" ]] || as_user tar -xzf "$RUNNER_TARBALL" -C "$dir"
+  as_user mkdir -p "$dir" || return 1
+  if [[ ! -x "$dir/config.sh" ]]; then as_user tar -xzf "$RUNNER_TARBALL" -C "$dir" || return 1; fi
   if [[ -f "$dir/.runner" ]]; then
-    as_user systemctl --user stop "devflow-runner@$key.service" || true
-    as_user rm -f "$dir/.runner" "$dir/.credentials" "$dir/.credentials_rsaparams"
+    as_user systemctl --user stop "devflow-runner@$key.service" || return 1
+    as_user rm -f "$dir/.runner" "$dir/.credentials" "$dir/.credentials_rsaparams" || return 1
   fi
   as_user "$dir/config.sh" --unattended --replace --url "https://github.com/$repo" --token "$token" \
-    --name "$(hostname)-$key" --labels "$labels" --work _work
+    --name "$(hostname)-$key" --labels "$labels" --work _work || return 1
   as_user systemctl --user enable --now "devflow-runner@$key.service"
 }
 
+requests=$(take_requests)
+[[ -n $requests ]] || exit 0
 while read -r key repo token labels; do
   if [[ "$repo" != "${key/__//}" ]]; then write_status "$key" "$repo" error "repo/key mismatch"; continue; fi
-  if out=$(register "$key" "$repo" "$token" "$labels" 2>&1); then
-    write_status "$key" "$repo" online "registered as $(hostname)-$key"
+  if register "$key" "$repo" "$token" "$labels" >/dev/null 2>&1; then
+    # Only GitHub's runners API can attest that the registered runner is online.
+    write_status "$key" "$repo" registered "registered as $(hostname)-$key; service started"
   else
-    write_status "$key" "$repo" error "$out"
+    write_status "$key" "$repo" error "runner registration or service activation failed"
   fi
-done < <(take_requests)
+done <<<"$requests"

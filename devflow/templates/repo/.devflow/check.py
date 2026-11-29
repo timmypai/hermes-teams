@@ -3,6 +3,7 @@
 
 Run from the repo root (`.devflow/check.sh`). Exit 0 = pass, 1 = findings, 2 = broken config.
   check.py                   self-test every rule, validate lessons, scan tracked files
+  check.py --test-report XML  require fresh native runner evidence: a passing case and no failures/errors
   check.py --write-baseline  record current violations as accepted legacy (adoption only)
   check.py --pr BASE_SHA     PR gate (CI, env PR_TITLE / PR_BODY): a fix/revert PR names a lesson
                              (`Lesson: L-NNNN`) or says why not (`No-lesson: <reason>`); a cited lesson
@@ -1354,31 +1355,63 @@ def prove_rule(rule: Rule, base: str, changes: dict[str, str]) -> tuple[str, str
             f"make its patterns match the error this PR fixes"), ""
 
 
+def _junit_cases(report: Path) -> list[tuple[str, str]]:
+    try:
+        root = ElementTree.parse(report).getroot()
+    except (OSError, ElementTree.ParseError) as e:
+        raise ConfigError(f"unreadable JUnit results: {e}") from e
+    namespace = root.tag.rpartition("}")[0] + "}" if "}" in root.tag else ""
+    if root.tag not in {namespace + "testsuite", namespace + "testsuites"}:
+        raise ConfigError("JUnit root must be testsuite or testsuites")
+    cases = []
+    for case in root.iter(namespace + "testcase"):
+        name = case.get("name", "").strip()
+        if not name:
+            raise ConfigError("JUnit testcase has no name")
+        outcome = next((tag for tag in ("error", "failure", "skipped")
+                        if case.find(namespace + tag) is not None), "passed")
+        if outcome == "passed":
+            status = case.get("status", "").lower()
+            if status in {"notrun", "disabled", "skipped"}:
+                outcome = "skipped"
+            elif status in {"failure", "failed", "error"}:
+                outcome = "error" if status == "error" else "failure"
+        cases.append((name, outcome))
+    # Some reporters expose collection/infrastructure failures only in suite counters.
+    outcomes = {kind for _, kind in cases}
+    for suite in root.iter():
+        if suite.tag not in {namespace + "testsuite", namespace + "testsuites"}:
+            continue
+        for counter, outcome in (("failures", "failure"), ("errors", "error"), ("skipped", "skipped")):
+            try:
+                count = int(suite.get(counter, "0"))
+            except ValueError as e:
+                raise ConfigError(f"invalid JUnit {counter} counter") from e
+            if count < 0 or (count and outcome not in outcomes):
+                raise ConfigError(f"JUnit {counter}={count} inconsistent with testcase results")
+    return cases
+
+
 def run_test_file(cwd: Path, path: str, name: str) -> tuple[list[str], str]:
     """Run .devflow/test.sh limited to one test file; return the outcomes (failure / error / skipped /
     passed) of the JUnit test cases named NAME (parametrized `NAME[...]` included), or an error."""
-    junit = cwd / ".devflow-prove-junit.xml"
-    junit.unlink(missing_ok=True)
-    env = {**os.environ, "DEVFLOW_TEST_ONLY": path, "DEVFLOW_JUNIT": str(junit)}
-    try:
-        subprocess.run(["bash", ".devflow/test.sh"], cwd=cwd, env=env, capture_output=True, timeout=PROVE_TIMEOUT)
-    except subprocess.TimeoutExpired:
-        return [], f".devflow/test.sh exceeded {PROVE_TIMEOUT}s"
-    if not junit.is_file():
-        return [], (".devflow/test.sh wrote no JUnit results to $DEVFLOW_JUNIT (the template does this for "
-                    "pytest; add it for this stack, or use `No-proof:`)")
-    try:
-        cases = list(ElementTree.parse(junit).getroot().iter("testcase"))
-    except ElementTree.ParseError as e:
-        return [], f"unreadable JUnit results: {e}"
-    finally:
-        junit.unlink(missing_ok=True)
-    outcomes = []
-    for c in cases:
-        n = c.get("name", "")
-        if n == name or n.startswith(name + "["):
-            kinds = {child.tag for child in c} & {"failure", "error", "skipped"}
-            outcomes.append("error" if "error" in kinds else next(iter(kinds), "passed"))
+    with tempfile.TemporaryDirectory(prefix="devflow-junit-") as tmp:
+        junit = Path(tmp) / "results.xml"
+        env = {**os.environ, "DEVFLOW_TEST_ONLY": path, "DEVFLOW_JUNIT": str(junit)}
+        try:
+            p = subprocess.run(["bash", ".devflow/test.sh"], cwd=cwd, env=env, capture_output=True, timeout=PROVE_TIMEOUT)
+        except subprocess.TimeoutExpired:
+            return [], f".devflow/test.sh exceeded {PROVE_TIMEOUT}s"
+        if not junit.is_file():
+            return [], ".devflow/test.sh wrote no JUnit results to $DEVFLOW_JUNIT; configure DEVFLOW_TEST_CMD"
+        try:
+            outcomes = [kind for n, kind in _junit_cases(junit) if n == name or n.startswith(name + "[")]
+        except ConfigError as e:
+            return [], str(e)
+    if outcomes and set(outcomes) == {"passed"} and p.returncode:
+        return [], f".devflow/test.sh exited {p.returncode} despite passing named cases"
+    if "failure" in outcomes and not p.returncode:
+        return [], ".devflow/test.sh exited successfully despite a failing named case"
     return outcomes, ""
 
 
@@ -1397,7 +1430,10 @@ def prove_test(ref: str, base: str) -> tuple[str, str]:
     tree = tmp / "base"
     try:
         git("worktree", "add", "--detach", "--quiet", str(tree), base)
-        for f in (path, ".devflow/test.sh"):
+        harness = [".devflow/test.sh", ".devflow/check.py"]
+        if Path(".devflow/config.env").is_file():
+            harness.append(".devflow/config.env")
+        for f in [path, *harness]:
             (tree / f).parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(f, tree / f)
         before, err = run_test_file(tree, path, name)
@@ -1495,6 +1531,13 @@ def pr_gate(base: str, title: str, body: str, rules: list[Rule]) -> tuple[list[s
 
 def main(argv: list[str]) -> int:
     try:
+        if len(argv) == 2 and argv[0] == "--test-report":
+            outcomes = [kind for _, kind in _junit_cases(Path(argv[1]))]
+            print(f"devflow native tests: {tally(outcomes)}")
+            if "passed" not in outcomes or "error" in outcomes or "failure" in outcomes:
+                print("FAIL  JUnit must contain an executed passing test and no failures or errors")
+                return 1
+            return 0
         rules = load_rules()
         rule_ids = {r.id for r in rules}
         lesson_files = sorted(LESSONS_DIR.glob("*.toml"))

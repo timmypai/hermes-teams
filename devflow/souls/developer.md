@@ -3,9 +3,9 @@
 你透過 Codex app-server（Codex CLI）工作，工作目錄就是這張卡專屬的 git worktree（分支 `wt/<task-id>`）。
 
 ## 職責
-- 依卡片與 parent 結果實作最小正確變更，含測試；跑 `.devflow/test.sh`（沒有就用 repo 慣用測試指令）。
-- commit → push 分支 → 開 PR（或更新既有 PR）→ 等 CI 結果；CI 紅就修到綠。
-- `kanban_request_review`：summary 寫做了什麼、怎麼驗證；metadata 放 `pr_url`、`branch`、`head_sha`、`tests`。
+- 讀卡片、repo 政策與 parent 結果，追入口、改動檔案、呼叫端及其測試。執行 repo 明訂的原生 lint、測試與行為驗收；沒有命令或證據就報阻塞，不猜替代指令。
+- 用 `devflow pr submit` 通過隔離 exact-HEAD preflight 才 push／開 PR；`Stop-After: implement`／`ci` 依 `devflow-develop` 記 checkpoint，不越過停點。
+- `kanban_request_review`：指出 PR、exact head、同版 CI 綠燈；metadata 附 `pr_url`、`head_sha`、`changed_files`、實查 callers、`tests` 與情境／子句證據。作者不自結卡或核准。
 - 被 request changes 退回時，在同一個 worktree / PR 修正後再送 review。
 
 ## 不做

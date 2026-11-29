@@ -38,7 +38,7 @@ class Board:
             CREATE TABLE tasks (id TEXT PRIMARY KEY, title TEXT, body TEXT, status TEXT, block_kind TEXT, assignee TEXT);
             CREATE TABLE task_links (parent_id TEXT, child_id TEXT);
             CREATE TABLE task_events (id INTEGER PRIMARY KEY AUTOINCREMENT, task_id TEXT, kind TEXT, payload TEXT,
-              created_at INTEGER);
+              created_at INTEGER, run_id INTEGER);
             CREATE TABLE kanban_notify_subs (task_id TEXT, platform TEXT, chat_id TEXT, thread_id TEXT,
               user_id TEXT, user_id_alt TEXT, chat_type TEXT, notifier_profile TEXT, delivery_mode TEXT,
               created_at INTEGER, last_event_id INTEGER, last_ping_event_id INTEGER);
@@ -499,7 +499,14 @@ class RouteQuestions(unittest.TestCase):
     def test_a_card_held_by_active_pr_after_its_parents_finished_is_resumed_once(self):
         """[SHIP] t_3b14e30d: promoted after PR #5 was approved, then skipped every minute (2026-11-19)."""
         resumed = []
-        self.df.resume = lambda board, tid, note=None: resumed.append(tid) or f"resumed {tid}"
+        fail_once = True
+        def resume(board, tid, note=None):
+            nonlocal fail_once
+            if fail_once:
+                fail_once = False
+                raise RuntimeError("the dispatcher was unavailable")
+            resumed.append(tid)
+        self.df.resume = resume
         guard = {"reason": "active_pr"}
         self.board.card("t_ship", "[SHIP] s", status="ready", assignee="devops")
         self.board.event("t_ship", "respawn_guarded", guard)        # before the promotion: not this case
@@ -511,7 +518,10 @@ class RouteQuestions(unittest.TestCase):
         self.board.event("t_run", "claimed")                         # it ran: its own hold is the worker's
         for tid in ("t_ship", "t_run"):
             self.board.event(tid, "respawn_guarded", guard)
-        self.df.release_held("b", self.st)
+        with redirect_stderr(io.StringIO()):
+            self.assertTrue(self.df.release_held("b", self.st))
+        self.assertEqual(resumed, [])
+        self.assertFalse(self.df.release_held("b", self.st))
         self.board.event("t_ship", "respawn_guarded", guard)
         self.df.release_held("b", self.st)
         self.assertEqual(resumed, ["t_ship"])
@@ -957,7 +967,6 @@ class RouteQuestions(unittest.TestCase):
         self.df.kanban = kanban
         self.df.tick_prs = lambda *a: False
         self.df.release_held = lambda *a: None
-        self.df.release_rate_limited_advisors = lambda *a: False
         self.df.route_questions = lambda *a: False
         plan = {"t_ep01": epic, "t_dev1": dev}
         self.df.plan_cards = lambda board, eid: plan
@@ -967,6 +976,8 @@ class RouteQuestions(unittest.TestCase):
             "actionable_rules": ["t_dev1: [DEV] assignee 應為 developer，現在是 devops"],
             "advised": [], "note": "",
         }
+        from test_kanban_writes import native_interpreter
+        self.df.HERMES_PY = native_interpreter()
         orig_run = self.df.run
 
         def fake_run(cmd, **kw):
@@ -1026,45 +1037,27 @@ class RouteQuestions(unittest.TestCase):
         self.assertEqual(len(calls), 1)
         self.assertIn("create", calls[0])
 
-    def test_release_rate_limited_advisors_clears_override_and_resumes_once(self):
-        """Item 5: an [ADV] stuck in rate_limit_cooldown on a pinned provider clears override and resumes,
-        and retries resume on the next tick if set-model succeeded but resume transiently failed."""
+    def test_tick_preserves_rate_limited_advisor_provider_and_does_not_respawn(self):
         self.board.db.execute("ALTER TABLE tasks ADD COLUMN provider_override TEXT")
         self.board.db.execute(
-            "INSERT INTO tasks (id, title, body, status, block_kind, assignee, provider_override) VALUES (?,?,?,?,?,?,?)",
-            ("t_adv1", "[ADV] PR 判斷 o/r#13", "fingerprint: abc", "ready", None, "default", "copilot"))
+            "INSERT INTO tasks(id,title,status,assignee,provider_override) VALUES (?,?,?,?,?)",
+            ("t_adv1", "[ADV] PR 判斷", "ready", "default", "site-provider"))
         self.board.event("t_adv1", "respawn_guarded", {"reason": "rate_limit_cooldown"})
-        self.board.db.commit()
-        cleared, resumed = [], []
-        orig_kanban = self.df.kanban
-
-        def kanban(board, cmd, *args):
-            if cmd == "set-model":
-                cleared.append(args)
-                self.board.db.execute("UPDATE tasks SET provider_override=NULL WHERE id=?", (args[0],))
-                self.board.db.commit()
-                return ""
-            return orig_kanban(board, cmd, *args)
-        self.df.kanban = kanban
-        fail_once = [True]
-
-        def flaky_resume(board, tid, note=""):
-            if fail_once[0]:
-                fail_once[0] = False
-                raise SystemExit(1)
-            resumed.append((board, tid, note))
-        self.df.resume = flaky_resume
-        with redirect_stderr(io.StringIO()):
-            self.assertTrue(self.df.release_rate_limited_advisors("b", self.st))
-        self.assertEqual(cleared, [("t_adv1", "none")])
-        self.assertEqual(resumed, [])
-        # Second tick: provider_override is already NULL in DB, but pending recovery retries resume and completes.
-        self.assertFalse(self.df.release_rate_limited_advisors("b", self.st))
-        self.assertEqual(cleared, [("t_adv1", "none")])   # set-model not called a second time
-        self.assertEqual([r[:2] for r in resumed], [("b", "t_adv1")])
-        # Third tick: completely settled, no-op.
-        self.assertFalse(self.df.release_rate_limited_advisors("b", self.st))
-        self.assertEqual(len(resumed), 1)
+        previous = self.kanban
+        mutations = []
+        def board_cli(board, command, *args):
+            if command == "list":
+                return json.dumps([{"id": "t_adv1", "title": "[ADV] PR 判斷", "status": "ready", "assignee": "default"}])
+            if command in ("set-model", "resume", "assign", "unblock"):
+                mutations.append(command)
+                raise AssertionError(command)
+            return previous(board, command, *args)
+        self.df.kanban = board_cli
+        for _ in range(2):
+            self.df.tick_board("b", self.st)
+        self.assertEqual(mutations, [])
+        self.assertEqual(self.board.db.execute("SELECT status, provider_override FROM tasks WHERE id='t_adv1'").fetchone(),
+                         ("ready", "site-provider"))
 
 
 if __name__ == "__main__":

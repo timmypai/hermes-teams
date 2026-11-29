@@ -1,4 +1,4 @@
-#!/opt/hermes/.venv/bin/python
+#!/usr/bin/env python3
 """Install devflow into the Hermes container (run as the hermes user).
 
 Idempotent. Configures the 7 profiles (default = Hermes) from roles.json:
@@ -11,9 +11,12 @@ from __future__ import annotations
 import fnmatch
 import json
 import os
+import re
+import shlex
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -21,21 +24,37 @@ from ruamel.yaml import YAML
 
 os.umask(0o022)
 
-DATA = Path("/opt/data")
-ROOT = DATA / "devflow"
+
+def _site_path(name: str) -> Path:
+    path = Path(os.environ.get(name, ""))
+    if not path.is_absolute():
+        sys.exit(f"set {name} to the absolute path in the Hermes runtime")
+    return path
+
+
+def _executable(variable: str, name: str) -> str:
+    command = os.environ.get(variable, name)
+    path = shutil.which(command)
+    if not path:
+        sys.exit(f"{command!r} is not executable; set {variable}")
+    return os.path.abspath(path)
+
+
+DATA = _site_path("DEVFLOW_HERMES_DATA")
+ROOT = _site_path("DEVFLOW_ROOT")
 _KIT_DIR = Path(__file__).resolve().parent
 if str(_KIT_DIR) not in sys.path:
     sys.path.insert(0, str(_KIT_DIR))
-from lib import lint_engine, policy as policy_lib, vendor as vendor_lib  # noqa: E402
+from lib import lint_engine, policy, trust, vendor as vendor_lib  # noqa: E402
 
-ROLES = json.loads((ROOT / "roles.json").read_text())
+ROLES = policy.load_roles(ROOT)
 VENDOR = ROOT / "vendor" / "mattpocock-skills"
-MP_SPEC = ROLES.get("mattpocock_skills") or {}
-MP_REPO = str(MP_SPEC.get("repo") or "https://github.com/mattpocock/skills")
-MP_SHA = str(MP_SPEC.get("sha") or "")
+MP_REPO = policy.required_setting(ROLES, "mattpocock_skills", "repo")
+MP_SHA = policy.required_setting(ROLES, "mattpocock_skills", "sha")
 STAMP = time.strftime("%Y%m%dT%H%M%S")
 BACKUP = DATA / "devflow-backup" / STAMP
-HERMES = shutil.which("hermes") or "/opt/hermes/bin/hermes"
+HERMES = _executable("DEVFLOW_HERMES_BIN", "hermes")
+CODEX = _executable("DEVFLOW_CODEX_BIN", "codex")
 MARK_BEGIN, MARK_END = "<!-- devflow:begin -->", "<!-- devflow:end -->"
 log_lines: list[str] = []
 
@@ -49,11 +68,11 @@ def home_of(role: str) -> Path:
     return DATA if role == "default" else DATA / "profiles" / role
 
 
-def sh(cmd: list[str], *, home: Path | None = None, check: bool = True, env_extra: dict | None = None) -> str:
-    env = {k: v for k, v in os.environ.items() if not k.startswith("HERMES_KANBAN")}
+def sh(cmd: list[str], *, home: Path | None = None, check: bool = True, gh_role: str | None = None) -> str:
+    env = trust.gh_env(ROLES, gh_role) if gh_role is not None else os.environ.copy()
+    env = {k: v for k, v in env.items() if not k.startswith("HERMES_KANBAN")}
     if home is not None:
         env["HERMES_HOME"] = str(home)
-    env.update(env_extra or {})
     p = subprocess.run(cmd, env=env, text=True, capture_output=True)
     if check and p.returncode != 0:
         sys.exit(f"FAILED {' '.join(cmd)}\n{p.stdout}\n{p.stderr}")
@@ -202,17 +221,62 @@ def set_env(home: Path, values: dict[str, str]) -> None:
     path.chmod(0o600)
 
 
-def gh_login(gh_dir: str) -> str:
-    return sh(["gh", "api", "user", "--jq", ".login"], env_extra={"GH_CONFIG_DIR": gh_dir}).strip()
+def gh_login(role: str) -> str:
+    return sh(["gh", "api", "user", "--jq", ".login"], gh_role=role).strip()
+
+
+def _profile_settings(role: str) -> dict:
+    profiles = ROLES["profiles"]
+    result = {key: policy.required_setting(profiles, role, key) for key in ("model", "provider")}
+    spec = profiles[role]
+    unsupported = spec.keys() - {"model", "provider", "plugins", "base_url", "api_mode"}
+    if unsupported:
+        raise ValueError(f"unknown profiles.{role} settings: {', '.join(sorted(unsupported))}")
+    for key in ("base_url", "api_mode"):
+        if key in spec:
+            result[key] = policy.required_setting(profiles, role, key)
+    plugins = spec.get("plugins", [])
+    if not isinstance(plugins, list) or any(
+        not isinstance(p, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]*", p) for p in plugins
+    ):
+        raise ValueError(f"profiles.{role}.plugins must be an array of plugin names")
+    result["plugins"] = plugins
+    return result
+
+
+def _write_model_config(home: Path, profile: dict) -> None:
+    # Use native YAML types, not `config unset` (which can re-expose inherited defaults)
+    # or CLI string coercion. Install the primary and clear the old provider chain together.
+    path = home / "config.yaml"
+    yaml = YAML()
+    cfg = (yaml.load(path.read_text()) if path.exists() else None) or {}
+    model = cfg.get("model")
+    if not isinstance(model, dict):
+        cfg["model"] = model = {}
+    model.update(default=profile["model"], provider=profile["provider"])
+    for key in ("base_url", "api_mode"):
+        if key in profile:
+            model[key] = profile[key]
+        else:
+            model.pop(key, None)
+    cfg["fallback_providers"] = ROLES["fallback_providers"]
+    cfg.pop("fallback_model", None)
+    with tempfile.NamedTemporaryFile(mode="w", dir=home, delete=False) as tmp:
+        replacement = Path(tmp.name)
+        try:
+            yaml.dump(cfg, tmp)
+            tmp.flush()
+            replacement.replace(path)
+        finally:
+            replacement.unlink(missing_ok=True)
 
 
 def configure_role(role: str, spec: dict, mp: dict[str, Path], pstack: list[str], persona: str,
-                   logins: dict[str, str]) -> None:
+                   logins: dict[str, str], profile: dict) -> None:
     home = home_of(role)
-    if not home.exists():
-        sys.exit(f"profile {role} missing at {home}; create it with `hermes profile create {role}` first")
     for f in ("SOUL.md", "config.yaml", "profile.yaml"):
         backup(home / f)
+    _write_model_config(home, profile)
     role_dir = build_role_dir(role, spec, mp)
     write_soul(role, home, persona)
     write_profile_yaml(home, spec)
@@ -224,17 +288,17 @@ def configure_role(role: str, spec: dict, mp: dict[str, Path], pstack: list[str]
         "skills.auto_load": json.dumps(spec["auto_load"]),
         "skills.disabled": json.dumps(disabled),
     }
-    wanted = ["pstack", *spec.get("plugins", [])]
+    wanted = ["pstack", *profile["plugins"]]
     for name in wanted:
         link = home / "plugins" / name
         if not (link.exists() or link.is_symlink()):
             link.parent.mkdir(exist_ok=True)
             link.symlink_to(DATA / "plugins" / name)
     cfg = raw_config(home)
-    if policy_lib.obsolete_hooks(ROLES):
-        policy_lib.retire_obsolete_hooks(
+    if obsolete_hooks := policy.obsolete_hooks(ROLES):
+        policy.retire_obsolete_hooks(
             home,
-            policy_lib.obsolete_hooks(ROLES),
+            obsolete_hooks,
             yaml_cls=YAML,
             backup_fn=backup,
             log_fn=log,
@@ -249,6 +313,12 @@ def configure_role(role: str, spec: dict, mp: dict[str, Path], pstack: list[str]
     else:
         settings.update(ROLES["kanban_dispatcher"])
     settings.update(spec.get("config", {}))
+    if role == "default":
+        settings["hooks.on_kanban_dispatch_tick"] = json.dumps([{
+            "command": shlex.join([str(ROOT / "bin" / "devflow"), "tick", "--hook"]), "timeout": 30,
+        }])
+    if role == "developer":
+        settings["model.codex_bin"] = str(ROOT / "bin" / "codex-developer")
     # Each `hermes config` call costs ~3 s of CLI startup; only call it for keys that differ.
     # UPPER_SNAKE keys live in .env, not config.yaml, so they are always re-set.
     changed = [k for k, v in settings.items() if config_value(cfg, k) != as_yaml_value(v)]
@@ -256,16 +326,23 @@ def configure_role(role: str, spec: dict, mp: dict[str, Path], pstack: list[str]
         config_set(home, key, settings[key])
     unset = [k for k in [*ROLES["kanban_unset"], *spec.get("unset", [])] if config_value(cfg, k) is not MISSING]
     for key in unset:
-        sh([HERMES, "config", "unset", key], home=home, check=False)
+        sh([HERMES, "config", "unset", key], home=home)
 
     login = logins[spec["gh"]]
     env = {
-        "GH_CONFIG_DIR": ROLES["gh"][spec["gh"]],
+        "GH_CONFIG_DIR": trust.gh_dir(ROLES, spec["gh"]),
+        "GIT_CONFIG_GLOBAL": str(ROOT / "gitconfig"),
+        "DEVFLOW_ROOT": str(ROOT), "DEVFLOW_HERMES_DATA": str(DATA),
+        "DEVFLOW_CONFIG": os.environ.get("DEVFLOW_CONFIG", str(ROOT / "config.json")),
+        "DEVFLOW_HERMES_PY": sys.executable, "DEVFLOW_HERMES_BIN": HERMES,
         "GIT_AUTHOR_NAME": spec["git_name"], "GIT_COMMITTER_NAME": spec["git_name"],
         "GIT_AUTHOR_EMAIL": f"{login}@users.noreply.github.com",
         "GIT_COMMITTER_EMAIL": f"{login}@users.noreply.github.com",
     }
     env.update(ROLES["common_env"])
+    if role == "developer":
+        env["DEVFLOW_CODEX_BIN"] = CODEX
+        env["DEVFLOW_CODEX_HOME"] = str(home / "codex")
     if spec.get("worker", True):
         env.update(ROLES["worker_env"])
     backup(home / ".env")
@@ -323,17 +400,28 @@ def main() -> None:
     if (ROOT / "rules" / "workflow").is_dir():
         if errs := lint_engine.self_test_dir(ROOT / "rules" / "workflow"):
             sys.exit("FAILED rules/workflow self-test:\n" + "\n".join(errs))
+    profiles = {role: _profile_settings(role) for role in ROLES["roles"]}
+    for role in profiles:
+        if not home_of(role).is_dir():
+            sys.exit(f"missing Hermes profile {role}: {home_of(role)}")
+        for plugin in ["pstack", *profiles[role]["plugins"]]:
+            if not (DATA / "plugins" / plugin).is_dir():
+                sys.exit(f"profiles.{role} requires an installed plugin: {plugin}")
+    gh_roles = ("builder", "reviewer", "judgment")
+    for role in gh_roles:
+        trust.gh_dir(ROLES, role)
+    logins = {role: gh_login(role) for role in gh_roles}
+    if not all(logins.values()) or len({login.casefold() for login in logins.values()}) != len(logins):
+        sys.exit("builder, reviewer and judgment require three distinct authenticated GitHub accounts")
     BACKUP.mkdir(parents=True, exist_ok=True)
     for d in ("state", "runner/requests", "runner/status"):
         (ROOT / d).mkdir(parents=True, exist_ok=True)
     mp = vendor_mattpocock()
     pstack = pstack_names()
     persona = base_persona()
-    logins = {name: gh_login(path) for name, path in ROLES["gh"].items()}
-    log(f"gh builder={logins['builder']} reviewer={logins['reviewer']}")
     retire_obsolete_skills()
     for role, spec in ROLES["roles"].items():
-        configure_role(role, spec, mp, pstack, persona, logins)
+        configure_role(role, spec, mp, pstack, persona, logins, profiles[role])
     retire_obsolete_cron()
     install_developer_codex()
     (BACKUP / "install.log").write_text("\n".join(log_lines) + "\n")
@@ -341,4 +429,7 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except ValueError as exc:
+        sys.exit(str(exc))

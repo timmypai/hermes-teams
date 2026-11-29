@@ -8,7 +8,7 @@ from . import policy as policy_lib
 
 PIPELINE_RE = re.compile(r"^\s*Pipeline[：:]\s*([A-Za-z0-9_-]+)\s*$", re.M | re.I)
 START_AT_RE = re.compile(r"^\s*Start-At[：:]\s*([A-Za-z0-9_-]+)\s*$", re.M | re.I)
-STOP_AFTER_RE = re.compile(r"^\s*Stop-After[：:]\s*([A-Za-z0-9_-]+)\s*$", re.M | re.I)
+STOP_AFTER_RE = re.compile(r"^[^\S\r\n]*Stop-After[：:][^\S\r\n]*([A-Za-z0-9_-]*)[^\S\r\n]*\r?$", re.M | re.I)
 PAUSED_AT_RE = re.compile(r"^\s*Paused-At[：:]\s*([A-Za-z0-9_-]+)\s*$", re.M | re.I)
 _EXPLICIT_MODE_RE = re.compile(r"^\s*Mode[：:]\s*([A-Za-z0-9_-]+)\s*$", re.M | re.I)
 
@@ -59,7 +59,13 @@ def parse_epic_pipeline(
     default_stop = str(cfg.get("default_stop") or (steps[-1] if steps else "accept")).strip().lower()
 
     raw_start_m = START_AT_RE.search(text)
-    raw_stop_m = STOP_AFTER_RE.search(text)
+    raw_stop_m = None
+    for declaration in STOP_AFTER_RE.finditer(text):
+        if not declaration.group(1):
+            raw_stop_m = declaration
+            break
+        if raw_stop_m is None:
+            raw_stop_m = declaration
     raw_paused_m = PAUSED_AT_RE.search(text)
 
     start_at = raw_start_m.group(1).strip().lower() if raw_start_m else default_start

@@ -15,6 +15,7 @@ from contextlib import closing, redirect_stdout
 from pathlib import Path
 from types import SimpleNamespace
 
+from test_kanban_writes import native_interpreter
 from test_judgment import KIT, REPO, Fake, load_devflow
 
 
@@ -27,7 +28,7 @@ class UnifiedTrustAndHumanApproval(unittest.TestCase):
         self.repo_dir = self.root / "repo"
         (self.repo_dir / ".devflow").mkdir(parents=True)
         (self.root / "state" / "repos.json").write_text(json.dumps({
-            "b": {"slug": "b", "repo": REPO, "path": str(self.repo_dir), "port": 18101, "default_branch": "main"}
+            "b": {"slug": "b", "repo": REPO, "path": str(self.repo_dir), "port": 18101, "default_branch": "main", "contract": True}
         }))
         os.environ["DEVFLOW_HERMES_DATA"] = str(self.root / "data")
         self.addCleanup(os.environ.pop, "DEVFLOW_HERMES_DATA", None)
@@ -36,7 +37,6 @@ class UnifiedTrustAndHumanApproval(unittest.TestCase):
         for name in ("pr_meta", "decide", "run", "kanban", "resume", "pr_reviews"):
             setattr(self.df, name, getattr(self.f, name))
         self.df.pr_files = lambda repo, n: self.f.files
-        self.df.gh_login = lambda role: {"reviewer": "rev", "builder": "bob"}[role]
         self.df.deploy_readiness = lambda slug: []
 
     def test_unified_trust_covers_config_env_and_deploy_hooks_while_keeping_verify_sh_open(self) -> None:
@@ -50,6 +50,9 @@ class UnifiedTrustAndHumanApproval(unittest.TestCase):
             ".devflow/deploy-post.sh",
             ".devflow/operate.sh",
             ".devflow/test.sh",
+            ".devflow/quality.sh",
+            ".devflow/authorize-environment.py",
+            ".github/workflows/operate.yml",
         ):
             with self.subTest(path=path):
                 res = self.df.judge(self.f.pr, [{"filename": path, "status": "modified", "patch": "+x"}])
@@ -79,6 +82,7 @@ class UnifiedTrustAndHumanApproval(unittest.TestCase):
 
     def test_ship_merge_enforces_exact_head_human_approval_for_protected_files(self) -> None:
         self.f.files = [{"filename": ".devflow/config.env", "status": "modified", "patch": "+DEVFLOW_MAX_DIFF_FILES=999"}]
+        self.df.branch_file = lambda repo, ref, path: "DEVFLOW_MAX_DIFF_FILES=999\n" if path == ".devflow/config.env" else None
         # Advisor already signed off `ok`, reviewer approved exact head, yet human approval is still missing!
         rec = self.df.judgment("b", REPO, 7)
         self.df.update_judgment(f"{REPO}#7", fp=rec["fingerprint"], advisor="t_adv1")
@@ -102,23 +106,24 @@ class UnifiedTrustAndHumanApproval(unittest.TestCase):
         os.environ["HERMES_KANBAN_TASK"] = "t_ship"
         self.addCleanup(os.environ.pop, "HERMES_KANBAN_TASK", None)
         with self.assertRaises(SystemExit) as cm_w:
-            self.df.cmd_approve(SimpleNamespace(board="b", pr=7, request=req_id, head=None, note="try", by="bot"))
+            self.df.cmd_approve(SimpleNamespace(board="b", pr=7, request=req_id, head=None, note="try"))
         self.assertEqual(cm_w.exception.code, 1)
         os.environ.pop("HERMES_KANBAN_TASK", None)
 
         # Omitted, empty, short prefix, or malformed --head (without --request) MUST fail closed
         for bad_head in (None, "", "a" * 12, "not-a-sha", "g" * 40):
             with self.subTest(bad_head=bad_head), self.assertRaises(SystemExit) as cm_bad:
-                self.df.cmd_approve(SimpleNamespace(board="b", pr=7, request=None, head=bad_head, note="bad", by="operator"))
+                self.df.cmd_approve(SimpleNamespace(board="b", pr=7, request=None, head=bad_head, note="bad"))
             self.assertEqual(cm_bad.exception.code, 1)
         self.assertNotIn(f"{REPO}#7", self.df.trust_lib.load_human_approvals(self.df.HUMAN_APPROVALS))
 
         # Stale reply: question was asked for head A (req_id), then head B arrives before the user answers.
         # Approving with `--request <req_id>` MUST fail closed (exit 1) and NEVER authorize or merge head B!
         self.f.pr["headRefOid"] = "b" * 40
+        self.f.ci_heads.add("b" * 40)
         self.f.reviews = [self.f.review("APPROVED", commit="b" * 40)]
         with self.assertRaises(SystemExit) as cm_stale_req:
-            self.df.cmd_approve(SimpleNamespace(board="b", pr=7, request=req_id, head=None, note="late reply for A", by="operator"))
+            self.df.cmd_approve(SimpleNamespace(board="b", pr=7, request=req_id, head=None, note="late reply for A"))
         self.assertEqual(cm_stale_req.exception.code, 1)
         self.assertNotIn(f"{REPO}#7", self.df.trust_lib.load_human_approvals(self.df.HUMAN_APPROVALS))
         rec_b = self.df.judgment("b", REPO, 7)
@@ -137,10 +142,11 @@ class UnifiedTrustAndHumanApproval(unittest.TestCase):
         self.f.cards["t_adv_a"] = {"status": "done", "verdict": "ok", "body": f"fingerprint: {rec_a['fingerprint']}"}
         buf_app = io.StringIO()
         with redirect_stdout(buf_app):
-            self.df.cmd_approve(SimpleNamespace(board="b", pr=7, request=req_id, head=None, note="ok", by="timmy"))
+            self.df.cmd_approve(SimpleNamespace(board="b", pr=7, request=req_id, head=None, note="ok"))
         app_out = json.loads(buf_app.getvalue())
         self.assertTrue(app_out["approved"])
         self.assertEqual(app_out["head_sha"], "a" * 40)
+        self.assertEqual(app_out["approved_by"], f"uid:{os.geteuid()}")
 
         buf_ok = io.StringIO()
         with redirect_stdout(buf_ok):
@@ -152,6 +158,7 @@ class UnifiedTrustAndHumanApproval(unittest.TestCase):
 
         # New head SHA invalidates old approval
         self.f.pr.update(state="OPEN", mergeCommit=None, headRefOid="c" * 40)
+        self.f.ci_heads.add("c" * 40)
         self.f.reviews = [self.f.review("APPROVED", commit="c" * 40)]
         self.f.merges.clear()
         rec2 = self.df.judgment("b", REPO, 7)
@@ -162,7 +169,7 @@ class UnifiedTrustAndHumanApproval(unittest.TestCase):
         self.assertEqual(cm_stale.exception.code, 6)
         self.assertEqual(self.f.merges, [])
 
-    def test_epic_user_decision_exact_head_directive_approves_protected_pr(self) -> None:
+    def test_epic_body_cannot_approve_protected_pr_even_with_exact_head(self) -> None:
         db = self.root / "data" / "kanban" / "boards" / "b" / "kanban.db"
         db.parent.mkdir(parents=True, exist_ok=True)
         head = "a" * 40
@@ -173,21 +180,22 @@ class UnifiedTrustAndHumanApproval(unittest.TestCase):
         with closing(sqlite3.connect(db)) as c, c:
             c.executescript("""
                 CREATE TABLE tasks (id TEXT PRIMARY KEY, title TEXT, body TEXT, status TEXT,
-                    completion_contract TEXT, goal_mode INTEGER DEFAULT 1);
+                    completion_contract TEXT, goal_mode INTEGER DEFAULT 1, block_kind TEXT);
             """)
-            c.execute("INSERT INTO tasks VALUES (?,?,?,?,?,1)", ("t_ep1", "[EPIC] e", epic_body, "todo", None))
-            c.execute("INSERT INTO tasks VALUES (?,?,?,?,?,1)",
-                      ("t_dev1", "[OPS] cfg", "EPIC: t_ep1\n", "review", f"https://github.com/{REPO}/pull/7"))
+            c.execute("INSERT INTO tasks VALUES (?,?,?,?,?,1,NULL)", ("t_ep1", "[EPIC] e", epic_body, "todo", None))
+            c.execute("INSERT INTO tasks VALUES (?,?,?,?,?,1,NULL)",
+                      ("t_dev1", "[OPS] cfg", "Allowed-Scope: .devflow/config.env\nEPIC: t_ep1\n", "review", f"https://github.com/{REPO}/pull/7"))
         self.f.files = [{"filename": ".devflow/config.env", "status": "modified", "patch": "+DEVFLOW_PORT=18101"}]
+        self.df.branch_file = lambda repo, ref, path: "DEVFLOW_PORT=18101\n" if path == ".devflow/config.env" else None
         rec = self.df.judgment("b", REPO, 7)
         self.df.update_judgment(f"{REPO}#7", fp=rec["fingerprint"], advisor="t_adv1")
         self.f.cards["t_adv1"] = {"status": "done", "verdict": "ok", "body": f"fingerprint: {rec['fingerprint']}"}
         buf = io.StringIO()
-        with redirect_stdout(buf):
+        with redirect_stdout(buf), self.assertRaises(SystemExit) as cm:
             self.df.cmd_ship_merge(SimpleNamespace(board="b", pr=7))
-        out = json.loads(buf.getvalue())
-        self.assertTrue(out["merged"])
-        self.assertEqual(out["human_approval"], "EPIC ## 使用者決定")
+        self.assertEqual(cm.exception.code, 6)
+        self.assertTrue(json.loads(buf.getvalue())["needs_human_approval"])
+        self.assertEqual(self.f.merges, [])
 
 
 class PlanRiskModeBehavior(unittest.TestCase):
@@ -204,12 +212,12 @@ class PlanRiskModeBehavior(unittest.TestCase):
         self.df = load_devflow(self.root)
 
     def test_tick_board_skips_llm_and_does_not_poison_advised_when_plan_risk_mode_is_off(self) -> None:
+        self.df.PLAN_RISK_MODE = "off"
         decide_calls = 0
         self.df.decide = lambda *a, **kw: (_ for _ in ()).throw(AssertionError("plan_risks must not call LLM when off"))
         self.df.deploy_readiness = lambda slug: []
         self.df.tick_prs = lambda *a: False
         self.df.release_held = lambda *a: None
-        self.df.release_rate_limited_advisors = lambda *a: False
         self.df.route_questions = lambda *a: False
         comments: list[tuple[str, str]] = []
         epic_body = "## 目標\ng\n## 驗收\n- AC-1 [manual] 人工驗收\n"
@@ -241,18 +249,16 @@ class PlanRiskModeBehavior(unittest.TestCase):
     def test_plan_risk_mode_needs_input_escalates_and_durably_gates_ship_and_merge_until_resolved(self) -> None:
         self.df.AUTO_PLAN_ADVISOR = False
         self.df.PLAN_RISK_MODE = "needs_input"
-        self.df.HERMES_PY = "/nonexistent-hermes-py"  # exercise real SQLite persistence path
+        self.df.HERMES_PY = native_interpreter()
         self.df.deploy_readiness = lambda slug: []
         self.df.tick_prs = lambda *a: False
         self.df.release_held = lambda *a: None
-        self.df.release_rate_limited_advisors = lambda *a: False
         self.df.route_questions = lambda *a: False
 
         f = Fake(self.df)
         for name in ("pr_meta", "run", "pr_reviews"):
             setattr(self.df, name, getattr(f, name))
         self.df.pr_files = lambda repo, n: f.files
-        self.df.gh_login = lambda role: {"reviewer": "rev", "builder": "bob"}[role]
         self.df.decide = lambda content, qs: {
             q["name"]: {"probability": 0.9 if q["name"] == "scope_creep" else 0.05} for q in qs
         }
@@ -271,7 +277,7 @@ class PlanRiskModeBehavior(unittest.TestCase):
                 );
                 CREATE TABLE task_links (parent_id TEXT, child_id TEXT);
                 CREATE TABLE task_events (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT, task_id TEXT, kind TEXT, payload TEXT, created_at INTEGER
+                    id INTEGER PRIMARY KEY AUTOINCREMENT, task_id TEXT, kind TEXT, payload TEXT, created_at INTEGER, run_id INTEGER
                 );
             """)
             c.executemany("INSERT INTO tasks VALUES (?,?,?,?,?,?,?,?,?,?,?,?)", [
@@ -378,10 +384,10 @@ class PlanRiskModeBehavior(unittest.TestCase):
         # Worker cannot run approve-plan
         os.environ["HERMES_KANBAN_TASK"] = "t_sh1"
         with self.assertRaises(SystemExit):
-            self.df.cmd_approve_plan(SimpleNamespace(board="b", epic="t_ep1", plan_hash=rhash, note="bot", by="bot"))
+            self.df.cmd_approve_plan(SimpleNamespace(board="b", epic="t_ep1", plan_hash=rhash, note="bot"))
         os.environ.pop("HERMES_KANBAN_TASK", None)
         with redirect_stdout(io.StringIO()):
-            self.df.cmd_approve_plan(SimpleNamespace(board="b", epic="t_ep1", plan_hash=rhash, note="Option B", by="timmy"))
+            self.df.cmd_approve_plan(SimpleNamespace(board="b", epic="t_ep1", plan_hash=rhash, note="Option B"))
         self.assertNotEqual(key_before_accept, self.df.tick_key("b"))
         self.df.decide = lambda content, qs: {
             q["name"]: {"probability": 0.9 if q["name"] == "scope_creep" else 0.05} for q in qs
@@ -409,7 +415,11 @@ class PlanRiskModeBehavior(unittest.TestCase):
         with closing(sqlite3.connect(db)) as c, c:
             c.execute("UPDATE tasks SET status = 'todo', block_kind = NULL WHERE id = 't_ep1'")
             c.execute("UPDATE tasks SET status = 'ready', block_kind = NULL WHERE id = 't_sh1'")
-            c.execute("INSERT INTO tasks VALUES (?,?,?,?,?,?,?,?,?,?,?,?)", (
+            c.execute("""
+                INSERT INTO tasks (id, title, body, status, assignee, workspace_kind, workspace_path,
+                                   completion_contract, created_by, result, goal_mode, block_kind)
+                VALUES (?,?,?,?,?,?,?,?,?,?,?,?)
+            """, (
                 "t_dev2", "[DEV] extra unrequested subsystem",
                 f"## 目標\n額外功能\n## 本卡完成\n{self.df.DONE_TEXT}\n## 驗收\n覆蓋：AC-1\nEPIC: t_ep1\n",
                 "ready", "developer", "worktree", str(self.root / "repo"), None, "orchestrator", None, 1, None,
@@ -434,7 +444,7 @@ class PlanRiskModeBehavior(unittest.TestCase):
         #     Both `cmd_ship_merge` (against live plan) and `cmd_approve_plan` (with stale hash) MUST fail closed!
         rhash2 = self.df.load_plan_risk_state()["b/t_ep1"]["rhash"]
         with redirect_stdout(io.StringIO()):
-            self.df.cmd_approve_plan(SimpleNamespace(board="b", epic="t_ep1", plan_hash=rhash2, note="ok2", by="timmy"))
+            self.df.cmd_approve_plan(SimpleNamespace(board="b", epic="t_ep1", plan_hash=rhash2, note="ok2"))
         with closing(sqlite3.connect(db)) as c, c:
             c.execute("UPDATE tasks SET status = 'todo', block_kind = NULL WHERE id = 't_ep1'")
             c.execute("UPDATE tasks SET body = body || '\n新增另一個未要求模組\n' WHERE id = 't_dev2'")
@@ -443,25 +453,27 @@ class PlanRiskModeBehavior(unittest.TestCase):
         self.assertEqual(cm_stale_live.exception.code, 7)
         self.assertEqual(f.merges, [])
         with self.assertRaises(SystemExit) as cm_stale_approve:
-            self.df.cmd_approve_plan(SimpleNamespace(board="b", epic="t_ep1", plan_hash=rhash2, note="stale", by="timmy"))
+            self.df.cmd_approve_plan(SimpleNamespace(board="b", epic="t_ep1", plan_hash=rhash2, note="stale"))
         self.assertEqual(cm_stale_approve.exception.code, 1)
 
-        # 5b. Adding `- 核准計畫風險：t_ep1 <live_hash>` to EPIC `## 使用者決定` MUST NOT mutate the plan hash
-        #     and MUST authorize `cmd_ship_merge` cleanly!
+        # Editing the EPIC body changes the reviewed plan, but its text cannot authorize the new hash.
         live_cards = self.df.plan_cards("b", "t_ep1")
         live_hash = self.df.plan_risk_fingerprint("t_ep1", live_cards, self.df.load_plan_risk_state()["b/t_ep1"]["gating"])
         with closing(sqlite3.connect(db)) as c, c:
             c.execute("UPDATE tasks SET body = body || ? WHERE id = 't_ep1'",
                       (f"\n## 使用者決定\n- 核准計畫風險：t_ep1 {live_hash}\n",))
         live_cards_after = self.df.plan_cards("b", "t_ep1")
-        self.assertEqual(
+        self.assertNotEqual(
             self.df.plan_risk_fingerprint("t_ep1", live_cards_after, self.df.load_plan_risk_state()["b/t_ep1"]["gating"]),
             live_hash,
         )
         buf_dir_ok = io.StringIO()
-        with redirect_stdout(buf_dir_ok):
+        with redirect_stdout(buf_dir_ok), self.assertRaises(SystemExit) as cm_directive:
             self.df.cmd_ship_merge(SimpleNamespace(board="b", pr=7))
-        self.assertTrue(json.loads(buf_dir_ok.getvalue())["merged"])
+        self.assertEqual(cm_directive.exception.code, 7)
+        self.assertFalse(json.loads(buf_dir_ok.getvalue())["merged"])
+        self.assertTrue(json.loads(buf_dir_ok.getvalue())["plan_risk_blocked"])
+        self.assertEqual(f.merges, [])
 
         # 5c. Stale `plan_risk_holds` bookkeeping MUST NEVER release a [SHIP] blocked on an UNRELATED dependency!
         resumed.clear()
@@ -498,11 +510,10 @@ class PlanRiskModeBehavior(unittest.TestCase):
     def test_enabling_plan_risk_mode_invalidates_cached_plan_and_tick_key_and_gates_ship(self) -> None:
         self.df.AUTO_PLAN_ADVISOR = False
         self.df.PLAN_RISK_MODE = "off"
-        self.df.HERMES_PY = "/nonexistent-hermes-py"
+        self.df.HERMES_PY = native_interpreter()
         self.df.deploy_readiness = lambda slug: []
         self.df.tick_prs = lambda *a: False
         self.df.release_held = lambda *a: None
-        self.df.release_rate_limited_advisors = lambda *a: False
         self.df.route_questions = lambda *a: False
 
         db = self.root / "data" / "kanban" / "boards" / "b" / "kanban.db"
@@ -518,7 +529,7 @@ class PlanRiskModeBehavior(unittest.TestCase):
                 );
                 CREATE TABLE task_links (parent_id TEXT, child_id TEXT);
                 CREATE TABLE task_events (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT, task_id TEXT, kind TEXT, payload TEXT, created_at INTEGER
+                    id INTEGER PRIMARY KEY AUTOINCREMENT, task_id TEXT, kind TEXT, payload TEXT, created_at INTEGER, run_id INTEGER
                 );
             """)
             c.executemany("INSERT INTO tasks VALUES (?,?,?,?,?,?,?,?,?,?,?,?)", [
@@ -577,18 +588,15 @@ class PlanRiskModeBehavior(unittest.TestCase):
     def test_ordinary_epic_needs_input_with_plan_risk_off_never_creates_permanent_plan_risk_lock(self) -> None:
         self.df.AUTO_PLAN_ADVISOR = False
         self.df.PLAN_RISK_MODE = "off"
-        self.df.HERMES_PY = "/nonexistent-hermes-py"
         self.df.deploy_readiness = lambda slug: []
         self.df.tick_prs = lambda *a: False
         self.df.release_held = lambda *a: None
-        self.df.release_rate_limited_advisors = lambda *a: False
         self.df.route_questions = lambda *a: False
 
         f = Fake(self.df)
         for name in ("pr_meta", "run", "pr_reviews"):
             setattr(self.df, name, getattr(f, name))
         self.df.pr_files = lambda repo, n: f.files
-        self.df.gh_login = lambda role: {"reviewer": "rev", "builder": "bob"}[role]
         self.df.decide = lambda content, qs: {q["name"]: {"probability": 0.05} for q in qs}
 
         db = self.root / "data" / "kanban" / "boards" / "b" / "kanban.db"
@@ -603,7 +611,7 @@ class PlanRiskModeBehavior(unittest.TestCase):
                 );
                 CREATE TABLE task_links (parent_id TEXT, child_id TEXT);
                 CREATE TABLE task_events (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT, task_id TEXT, kind TEXT, payload TEXT, created_at INTEGER
+                    id INTEGER PRIMARY KEY AUTOINCREMENT, task_id TEXT, kind TEXT, payload TEXT, created_at INTEGER, run_id INTEGER
                 );
             """)
             c.executemany("INSERT INTO tasks VALUES (?,?,?,?,?,?,?,?,?,?,?,?)", [
@@ -681,11 +689,10 @@ class PlanRiskModeBehavior(unittest.TestCase):
     def test_plan_edit_while_waiting_supersedes_own_question_without_overwriting_unrelated_question(self) -> None:
         self.df.AUTO_PLAN_ADVISOR = False
         self.df.PLAN_RISK_MODE = "needs_input"
-        self.df.HERMES_PY = "/nonexistent-hermes-py"
+        self.df.HERMES_PY = native_interpreter()
         self.df.deploy_readiness = lambda slug: []
         self.df.tick_prs = lambda *a: False
         self.df.release_held = lambda *a: None
-        self.df.release_rate_limited_advisors = lambda *a: False
         self.df.route_questions = lambda *a: False
 
         db = self.root / "data" / "kanban" / "boards" / "b" / "kanban.db"
@@ -701,7 +708,7 @@ class PlanRiskModeBehavior(unittest.TestCase):
                 );
                 CREATE TABLE task_links (parent_id TEXT, child_id TEXT);
                 CREATE TABLE task_events (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT, task_id TEXT, kind TEXT, payload TEXT, created_at INTEGER
+                    id INTEGER PRIMARY KEY AUTOINCREMENT, task_id TEXT, kind TEXT, payload TEXT, created_at INTEGER, run_id INTEGER
                 );
             """)
             c.executemany("INSERT INTO tasks VALUES (?,?,?,?,?,?,?,?,?,?,?,?)", [
@@ -765,12 +772,12 @@ class PlanRiskModeBehavior(unittest.TestCase):
 
         # Stale H1 approval is refused.
         with self.assertRaises(SystemExit):
-            self.df.cmd_approve_plan(SimpleNamespace(board="b", epic="t_ep1", plan_hash=h1, by="timmypai", note="stale"))
+            self.df.cmd_approve_plan(SimpleNamespace(board="b", epic="t_ep1", plan_hash=h1, note="stale"))
 
         # Explicit H2 acceptance + answering ev2 recovers and releases t_sh1.
         buf = io.StringIO()
         with redirect_stdout(buf):
-            self.df.cmd_approve_plan(SimpleNamespace(board="b", epic="t_ep1", plan_hash=h2, by="timmypai", note="approved v2"))
+            self.df.cmd_approve_plan(SimpleNamespace(board="b", epic="t_ep1", plan_hash=h2, note="approved v2"))
         self.assertEqual(json.loads(buf.getvalue())["status"], "accepted")
         with closing(sqlite3.connect(db)) as c, c:
             c.execute("UPDATE tasks SET status = 'todo', block_kind = NULL WHERE id = 't_ep1'")
@@ -796,11 +803,10 @@ class PlanRiskModeBehavior(unittest.TestCase):
             with self.subTest(epic_status=epic_status):
                 self.df.AUTO_PLAN_ADVISOR = False
                 self.df.PLAN_RISK_MODE = "needs_input"
-                self.df.HERMES_PY = "/nonexistent-hermes-py"
+                self.df.HERMES_PY = native_interpreter()
                 self.df.deploy_readiness = lambda slug: []
                 self.df.tick_prs = lambda *a: False
                 self.df.release_held = lambda *a: None
-                self.df.release_rate_limited_advisors = lambda *a: False
                 self.df.route_questions = lambda *a: False
                 if self.df.PLAN_RISK_STATE.exists():
                     self.df.PLAN_RISK_STATE.unlink()
@@ -820,7 +826,7 @@ class PlanRiskModeBehavior(unittest.TestCase):
                         );
                         CREATE TABLE task_links (parent_id TEXT, child_id TEXT);
                         CREATE TABLE task_events (
-                            id INTEGER PRIMARY KEY AUTOINCREMENT, task_id TEXT, kind TEXT, payload TEXT, created_at INTEGER
+                            id INTEGER PRIMARY KEY AUTOINCREMENT, task_id TEXT, kind TEXT, payload TEXT, created_at INTEGER, run_id INTEGER
                         );
                     """)
                     c.executemany("INSERT INTO tasks VALUES (?,?,?,?,?,?,?,?,?,?,?,?)", [
@@ -922,7 +928,6 @@ class DocAndContractConsistency(unittest.TestCase):
         default_soul = (KIT / "souls" / "default.md").read_text(encoding="utf-8")
         self.assertNotIn("devflow resume <slug> <task> --note", default_soul)
         self.assertIn("devflow answer", default_soul)
-        self.assertIn("絕不執行 `devflow approve`", default_soul)
         self.assertNotIn("寫進卡片「提示」", default_soul)
 
         reviewer_soul = (KIT / "souls" / "reviewer.md").read_text(encoding="utf-8")
@@ -934,7 +939,6 @@ class DocAndContractConsistency(unittest.TestCase):
 
         intake_skill = (KIT / "skills" / "devflow-intake" / "SKILL.md").read_text(encoding="utf-8")
         self.assertNotIn("寫進卡片「提示」", intake_skill)
-        self.assertIn("絕不執行 `devflow approve`", intake_skill)
 
         devops_skill = (KIT / "skills" / "devflow-devops" / "SKILL.md").read_text(encoding="utf-8")
         self.assertIn("plan_risk_blocked=true", devops_skill)
@@ -946,10 +950,27 @@ class DocAndContractConsistency(unittest.TestCase):
         self.assertIn("devflow approve ", chat_section)
         self.assertIn("--request", chat_section)
         self.assertIn("嚴禁改查", chat_section)
-        self.assertIn("絕不執行 `devflow approve`", chat_section)
+        self.assertIn("Bot Chat／worker 絕不執行 `devflow approve`", chat_section)
         self.assertIn("devflow approve-plan ", chat_section)
-        self.assertIn("絕不執行 `devflow approve-plan`", chat_section)
+        self.assertIn("Bot Chat／worker 絕不執行 `devflow approve-plan`", chat_section)
+        self.assertIn("operator 親自在受保護 runtime", chat_section)
 
+    def test_approval_requires_registered_nonroot_os_identity(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            shutil.copy(KIT / "roles.json", root / "roles.json")
+            df = load_devflow(root)
+            config = root / "config.json"
+            original = json.loads(config.read_text())
+            uid = os.geteuid()
+            self.assertGreater(uid, 0, "run this check as an unprivileged user")
+            self.assertEqual(df.operator_identity(), f"uid:{uid}")
+            for unauthorized in (uid + 1, 0, None, str(uid)):
+                config.write_text(json.dumps({**original, "operator": {"uid": unauthorized}}))
+                with self.subTest(uid=unauthorized), self.assertRaises(SystemExit):
+                    df.operator_identity()
+
+    def test_cli_and_live_docs_have_no_project_specific_examples(self) -> None:
         cli_src = (KIT / "bin" / "devflow").read_text(encoding="utf-8")
         self.assertNotIn("metadata.board_ops", cli_src)
 

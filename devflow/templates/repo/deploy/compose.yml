@@ -4,6 +4,8 @@ services:
     image: ${DEVFLOW_IMAGE}
     build:
       context: ..
+      labels:
+        org.opencontainers.image.revision: "${DEVFLOW_SOURCE_SHA}"
     env_file:
       - .env
     ports:

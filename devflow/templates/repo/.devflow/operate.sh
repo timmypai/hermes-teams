@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Hermes 的 UI 操作：在 Playwright 官方映像內對「已部署的正式服務」跑一個操作腳本 .devflow/ui/ops/<op>.spec.ts。
-# 由 operate.yml（Oracle VM self-hosted runner）執行；本機除錯可自己設 DEVFLOW_NET / DEVFLOW_INNER_URL。
+# 由 operate.yml 在經核准可連到該服務的 runner 執行。
 # 環境：
 #   DEVFLOW_OP       操作名稱（小寫英數與 -）
 #   DEVFLOW_OP_ARGS  非秘密參數 JSON 物件；腳本讀 process.env.DEVFLOW_OP_ARGS
@@ -21,8 +21,8 @@ v=$(grep -oE '"@playwright/test": *"[0-9]+\.[0-9]+\.[0-9]+"' .devflow/ui/package
 : "${v:?pin an exact @playwright/test version (x.y.z) in .devflow/ui/package.json}"
 
 project="devflow-${DEVFLOW_APP:?}"
-net=${DEVFLOW_NET:-${project}_default}
-url=${DEVFLOW_INNER_URL:-http://${project}-${DEVFLOW_SERVICE:-app}-1:${DEVFLOW_APP_PORT:?}}
+net=${project}_default
+url=http://${DEVFLOW_SERVICE:?configure the deployed compose service}:${DEVFLOW_APP_PORT:?}
 
 E=.devflow/evidence/operate
 rm -rf "$E"; mkdir -p "$E" .devflow/ui/node_modules
@@ -31,11 +31,18 @@ envf=$(mktemp); chmod 600 "$envf"; trap 'rm -f "$envf"' EXIT
 printf '%s\n' "${DEVFLOW_OPS_ENV:-}" >"$envf"
 
 echo "operate $op -> $url"
-# 容器以 root 跑：結束前把 /evidence 與 npm 可能新建的 package-lock.json 交還主機使用者（見 playwright.sh）。
-docker run --rm --ipc=host --network "$net" --env-file "$envf" \
+[[ -f .devflow/ui/package-lock.json ]] || { echo 'commit a reviewed UI package-lock.json' >&2; exit 2; }
+docker run --rm --shm-size=1g --network "$net" --env-file "$envf" \
   -e BASE_URL="$url" -e CI=1 -e DEVFLOW_OP="$op" -e DEVFLOW_OP_ARGS -e DEVFLOW_OP_RESULT=/evidence/result.json \
-  -v "$PWD/.devflow/ui:/ui" -v /ui/node_modules -v "$E:/evidence" -w /ui \
+  -v "$PWD/.devflow/ui:/ui:ro" -v /ui/node_modules -v "$E:/evidence" -w /ui \
   "mcr.microsoft.com/playwright:v${v}-noble" \
-  bash -c 'if [ -f package-lock.json ]; then npm ci --no-audit --no-fund; else npm install --no-audit --no-fund; fi >/dev/null && npx playwright test "ops/$DEVFLOW_OP.spec.ts" --trace off
-    rc=$?; owner=$(stat -c %u:%g /evidence); chown -R "$owner" /evidence
-    [ ! -f package-lock.json ] || chown "$(stat -c %u:%g /ui)" package-lock.json; exit $rc'
+  bash -c 'trap '\''chown -R "$(stat -c %u:%g /evidence)" /evidence'\'' EXIT
+    npm ci --no-audit --no-fund && ./node_modules/.bin/playwright test "ops/$DEVFLOW_OP.spec.ts" --trace off'
+python3 - "$E" <<'PY'
+import json, pathlib, sys
+path = pathlib.Path(sys.argv[1])
+result = json.loads((path / "result.json").read_text())
+stats = json.loads((path / "playwright-report.json").read_text())["stats"]
+if not isinstance(result, dict) or not result or not stats["expected"] or any(stats[k] for k in ("skipped", "unexpected", "flaky")):
+    sys.exit("incomplete operation report or operation result")
+PY

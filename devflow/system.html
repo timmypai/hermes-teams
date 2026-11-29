@@ -124,11 +124,11 @@
 <body>
 <main class="shell">
   <header>
-    <div class="masthead"><div class="brand">HERMES / DEVFLOW</div><div class="edition">ENGINEERING SYSTEM NOTE · 2026-11-15</div></div>
+    <div class="masthead"><div class="brand">HERMES / DEVFLOW</div><div class="edition">ENGINEERING SYSTEM NOTE</div></div>
     <div class="hero">
       <div>
         <p class="eyebrow">Multi-agent engineering · closed-loop delivery</p>
-        <h1>多代理人協作，<span>從需求到可驗收的部署。</span></h1>
+        <h1>多代理人協作，<span>從需求到有證據的交付。</span></h1>
         <p class="lede">七個 Bot 共用一份任務依賴圖。以可觀察的驗收條件驅動實作，把 PR、獨立審查、CI 與部署證據接回同一個交付閉環。</p>
       </div>
       <aside class="principle" aria-label="交付原則">
@@ -235,13 +235,13 @@
   </section>
 
   <section id="delivery" aria-labelledby="delivery-heading">
-    <div class="section-head"><span class="section-no">02</span><h2 id="delivery-heading">交付路徑：同一套情境，PR 紅綠、整合全跑、部署 smoke</h2></div>
-    <p class="section-intro">以下是具備 Dockerfile、啟用部署且已接入 devflow 契約的服務路徑。PR 驗證環境與 VM 正式執行環境分開；不是把 CI 建出的同一份映像直接晉升。</p>
+    <div class="section-head"><span class="section-no">02</span><h2 id="delivery-heading">交付路徑：CI 驗行為，部署讀回實際版本</h2></div>
+    <p class="section-intro">下圖是已接入契約、另經授權部署的服務路徑。所有 repo 都要在目前預設分支 SHA 的隔離 CI 跑完整非空驗收。未部署的 repo 不經過後兩階段，不回報部署版本或網址。</p>
     <figure>
       <div class="diagram-container" tabindex="0" role="region" aria-label="CI/CD 階段圖，可左右捲動">
         <svg viewBox="0 0 1280 720" xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="system-delivery-title system-delivery-desc">
           <title id="system-delivery-title">從 PR CI 到部署後驗證的交付階段</title>
-          <desc id="system-delivery-desc">CI 平行測試與驗收後，devops 核對審查與目前 head 再合併，VM 重新建置並啟動候選版本，健康與驗收通過後才標記 live 並產生部署證據。</desc>
+          <desc id="system-delivery-desc">PR 通過原生 lint、測試、規則與行為驗收後，獨立審查再合併。另獲特定版本部署授權才觸發主機建置、啟動與容器版本、映像、健康讀回。</desc>
           <defs>
             <marker id="delivery-arrow" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polygon points="0 0, 8 3, 0 6" fill="#4f5d75"/></marker>
             <marker id="delivery-arrow-accent" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polygon points="0 0, 8 3, 0 6" fill="#bf4520"/></marker>
@@ -268,25 +268,24 @@
           <!-- Stable semantic slots: actor/location, input, control, primary output. -->
           <text class="name" x="176" y="192">GitHub-hosted runner</text><text class="tech" x="176" y="216">ubuntu-latest</text>
           <text class="human" x="176" y="292">PR 變更與 Given/When/Then 情境</text><text class="tech" x="176" y="316">verify.sh / verify-base.sh</text>
-          <text class="human" x="176" y="392">test、check、verify、verify-base 平行</text><text class="tech" x="176" y="416">devflow-ci needs 全部</text>
+          <text class="human" x="176" y="392">lint、test、rules、verify、base</text><text class="tech" x="176" y="416">devflow-ci</text>
           <text class="human" x="176" y="492">PR 驗收證據（head + base）</text><text class="tech" x="176" y="516">devflow-evidence-pr|base-&lt;sha&gt;-&lt;attempt&gt;</text>
 
           <text class="name" x="448" y="192">DevOps / GitHub</text><text class="tech" x="448" y="216">[SHIP] / builder identity</text>
           <text class="human" x="448" y="292">已審查 PR 與目前 head</text><text class="tech" x="448" y="316">approval + required checks</text>
           <text class="human" x="448" y="392">核對最新 SHA 與合併條件</text><text class="tech" x="448" y="416">completion_contract / ruleset</text>
-          <text class="human" x="448" y="492">預設分支更新觸發部署</text><text class="tech" x="448" y="516">push: main / master</text>
-
-          <text class="name" x="720" y="192">Oracle VM / devflow</text><text class="tech" x="720" y="216">[self-hosted, devflow]</text>
-          <text class="human" x="720" y="292">分支 SHA 與部署環境設定</text><text class="tech" x="720" y="316">GITHUB_SHA / DEVFLOW_APP_ENV</text>
-          <text class="human" x="720" y="392">rootless Docker；主機重新建置</text><text class="tech" x="720" y="416">compose build --pull / up -d</text>
+          <text class="human" x="448" y="492">合併不觸發部署</text><text class="tech" x="448" y="516">default branch SHA</text>
+          <text class="name" x="720" y="192">目標主機 / runner</text><text class="tech" x="720" y="216">protected environment</text>
+          <text class="human" x="720" y="292">授權的目標與版本</text><text class="tech" x="720" y="316">workflow_dispatch / expected_sha</text>
+          <text class="human" x="720" y="392">核對環境與本次獨立核准</text><text class="tech" x="720" y="416">environment ID / run approval</text>
           <text class="human" x="720" y="492">已啟動的候選版本</text><text class="tech" x="720" y="516">127.0.0.1:&lt;allocated-port&gt;</text>
 
-          <text class="name" x="992" y="192">同一 VM / deploy.sh</text><text class="tech" x="992" y="216">health + smoke 情境</text>
-          <text class="human" x="992" y="292">候選服務只跑唯讀 [smoke]</text><text class="tech" x="992" y="316">DEVFLOW_SMOKE=1 / Playwright</text>
-          <text class="human" x="992" y="392">兩項通過才更新 live 標記</text><text class="human" x="992" y="416">未通過 → 先採證再回滾，run 失敗</text>
+          <text class="name" x="992" y="192">目標主機 / deploy.sh</text><text class="tech" x="992" y="216">running container</text>
+          <text class="human" x="992" y="292">讀回版本、映像與健康</text><text class="tech" x="992" y="316">source_sha / image_id / health</text>
+          <text class="human" x="992" y="392">同版讀回才算部署成功</text><text class="human" x="992" y="416">失敗 → 保存證據並嘗試回滾</text>
           <text class="human" x="992" y="492">部署證據；整合 run 再全跑</text><text class="tech" x="992" y="516">devflow-evidence-deploy-&lt;sha&gt;-&lt;attempt&gt;</text>
 
-          <text class="human" x="160" y="592">旁路證據：獨立的 quality workflow 產生 CRAP／重複／mutation 報告，不是 required check，不擋合併。</text>
+          <text class="human" x="160" y="592">CI 的 quality job 是必過的專案原生 lint；獨立 metrics workflow 報告複雜度、重複與 mutation，不取代 lint。</text>
           <text class="human" x="160" y="620">候選版本先 up 再驗證；這不是 blue-green、canary 或零停機部署承諾。</text>
           <line class="rule" x1="40" y1="660" x2="1240" y2="660"/>
           <line class="route" x1="40" y1="688" x2="80" y2="688"/><text class="human" x="92" y="692">受控交付方向</text>
@@ -305,9 +304,9 @@
         <h3>任務與工作空間</h3>
         <dl>
           <dt>單位：一張 DEV，一個可獨立合併的 PR</dt>
-          <dd>卡片 body 保存目標、編號 AC、提示與「覆蓋：AC-n」。純研究或文件工作不必建立 SHIP；OPS 負責 repo 接入、CI/CD 與 runner。</dd>
+          <dd>用白話目標、編號 AC 與結構化 Allowed-Scope、Out-of-Scope、Verify 定義責任。沒有 PR 的研究不需 SHIP；有合併不等於有部署。</dd>
           <dt>隔離：工作空間不同，並行不等於可同寫</dt>
-          <dd><code>[DEV] / [OPS]</code> 由 dispatcher 配置 worktree；<code>[RES] / [ADV]</code> 用 scratch；<code>[ARCH] / [SHIP] / [EPIC] / [ADJ]</code> 用 dir。Reviewer 在原 worktree 驗證，但不提交或改寫 PR。</dd>
+          <dd><code>[DEV] / [OPS]</code> 用 worktree；<code>[RES] / [ADV]</code> 用 scratch；其餘使用 dir。Reviewer 核對同一 head，在無寫入憑證的隔離環境驗證，不改寫 PR。</dd>
           <dt>等待：依賴驅動，不讓 worker 睡著輪詢</dt>
           <dd>EPIC 以 dependency block 等待葉節點。預設 dispatcher 設定同時最多 4 張 in-progress、每個 profile 最多 2 張；這是派工設定，不是實際吞吐量。</dd>
           <dt>調整：受限操作交給 gateway</dt>
@@ -316,24 +315,25 @@
       </article>
       <article class="contract">
         <h3>證據追溯鍵</h3>
-        <p class="note">每個情境 <code>&lt;EPIC&gt;/AC-n.Sm</code> 都能找到負責卡、PR head、CI run（head + base 紅綠）、整合 run、部署 run，以及步驟輸出或 UI 截圖。下面是跨階段關聯欄位，不是所有角色共用的單一 JSON schema。</p>
+        <p class="note">每個自動情境 <code>&lt;EPIC&gt;/AC-n.Sm</code> 追到負責卡、PR head、實際改動與 callers、head/base CI、同版隔離整合 run 及步驟證據。部署讀回另算，不執行產品情境。</p>
         <pre aria-label="交接欄位關聯">EPIC.body
   AC-1..n                 可觀察結果
 
 DEV / REVIEW metadata
   pr_url · head_sha       變更版本
+  changed_files · callers 實查變更與影響路徑
   tests · acceptance      測試與逐條證據
   probes                  reviewer 獨立探測
 
 SHIP metadata
-  deploy_run_id           部署 run
-  acceptance · followups  部署後驗證與缺漏
+  integration_sha         整合驗收版本
+  deploy_sha · image_id   只有真實部署且讀回成功才記錄
 
 EPIC completion metadata
   prs · deploy_runs
   acceptance[]
     ac · verdict · probability · evidence</pre>
-        <p class="note"><code>.devflow/evidence/acceptance.json</code> 保存每個情境的 Given/When/Then 結果與身分（repo、head_sha、run、attempt）；<code>logs/</code> 是步驟輸出，<code>shots/</code> 是 UI 截圖。<code>head_sha</code> 指 PR 版本，部署 run 的 SHA 是合併提交，兩者不相等；<code>check acceptance</code> 用 GitHub API 分別核對。</p>
+        <p class="note"><code>acceptance.json</code> 保存 CI 的行為證據；<code>deployment.json</code> 保存特定部署 run 的實際讀回。<code>check acceptance</code> 分別核對 repo、workflow、版本、run、attempt，不以 PR head 冒充合併後版本，不沿用舊綠燈。</p>
       </article>
     </div>
   </section>
@@ -345,17 +345,17 @@ EPIC completion metadata
         <caption class="note">下表補充主圖未展開的失敗分支；回滾成功也不會把失敗的交付判為成功。</caption>
         <thead><tr><th scope="col">觀察到的失敗</th><th scope="col">回路與責任人</th><th scope="col">再次前進的條件</th></tr></thead>
         <tbody>
-          <tr><td>需求或計畫有疑慮</td><td>計畫變動觸發 <code>check plan</code>；新疑慮交 Hermes 的 <code>[ADV]</code>。需要修正時，orchestrator 用 <code>[ADJ]</code> 調整卡片與依賴。</td><td>重新建立可觀察的 AC 覆蓋。只有含不可回復操作的 ADV 會阻擋 SHIP；一般建議不擋。</td></tr>
+          <tr><td>計畫有疑慮</td><td>規則永遠檢查。<code>plan_risk_mode=needs_input</code>（預設）將高風險交人定錨；<code>advisor</code> 才自動詢問 advisor；<code>off</code> 不做計畫語意判斷。</td><td>必要判斷不可用時不換模型或假設通過；明確的計畫核准只對該 EPIC 計畫雜湊有效，不授予部署權。</td></tr>
           <tr><td>PR CI 失敗／審查退件</td><td>Developer 修正同一卡／PR，補足行為實作與情境；Reviewer 用 <code>check acceptance --review</code> 依最新 head 重審，不能拿舊 SHA 的證據放行。</td><td>目前 head 的必要檢查通過（含 base 紅綠），退件理由已解決；reviewer 的探測與驗收證據充分。</td></tr>
-          <tr><td>候選服務 up／health／verify 失敗</td><td><code>deploy.sh</code> 先以 <code>capture.sh</code> 保存候選容器的狀態、退出原因與本次部署後的 log（已遮罩），再以上一個 <code>:live</code> 映像 <code>--no-build</code> 恢復並重跑 health；本次部署仍以非零結束。build 失敗則不動執行中版本。</td><td>DevOps 讀 <code>devflow-diagnostics-deploy-&lt;sha&gt;</code> 分類問題；程式問題由 developer 用 GitHub-hosted <code>repro.yml</code> 重現後修正並重新部署，不能以回滾健康代替 AC 驗收。</td></tr>
-          <tr><td>部署完成，但 AC 不完整</td><td>Orchestrator 用 <code>check acceptance --pr …</code>：向 GitHub 核對各 run 身分、情境結果與整合 run，再逐條判讀。缺實作、缺情境或缺整合 run 就補 DEV／SHIP 卡，重新掛到 EPIC。</td><td>所有 AC 有 PASS 與可追溯證據。只有 Decisions 偏嚴時，orchestrator 可附具體證據與理由判 PASS；確定性檢查的 FAIL 不能改判。</td></tr>
+          <tr><td>候選服務啟動或讀回失敗</td><td>保存候選容器狀態與遮罩後的 log。依已知成功 release 的映像 ID 與設定嘗試恢復，本次部署仍失敗；build 失敗不動執行中版本。</td><td>查診斷與實際恢復狀態。若需要修正，用隔離環境重現；新 SHA 須另行取得部署授權。</td></tr>
+          <tr><td>整合驗收或部署證據不足</td><td>Orchestrator 依 <code>check acceptance</code> 的原因補實作、情境、實際人工證據或同版 run。缺授權保留未部署；不以重派繞過。</td><td>所有 AC 有可追溯 PASS 且 CLI 成功才完成；FAIL／UNJUDGED 都不能由代理改判。</td></tr>
           <tr><td>worker crash／卡片無法續跑</td><td>Hermes 轉 ADJ；orchestrator 修根因，以 <code>devflow-ops resume</code> 續跑；無法修改的卡片契約則建替代卡並移接依賴。</td><td>修復的設定或行為已實測。重複根因應落到 repo 的驗證／CI；kit 層問題列 followups，交使用者決定。</td></tr>
           <tr><td>方向、成本或破壞性資料操作未決</td><td>標記 <code>needs_input</code>，由 Hermes 問使用者；不是由代理人自行猜測授權。</td><td>使用者決定後才續跑受影響路徑；既有未受阻工作可繼續。</td></tr>
         </tbody>
       </table>
     </div>
     <aside class="boundary">
-      <h3>目前閉環止於部署後驗收，不等於持續營運監控</h3>
+      <h3>一次交付與版本讀回，不等於持續營運監控</h3>
       <p>repo 範本沒有定義持續 metrics／traces／SLO 監控、自動從正式環境事件開卡，或 pager 輪值。日後發現問題可再由 Hermes 建新 EPIC，但不能把這條人工入口描述成已自動化的 production feedback。</p>
     </aside>
   </section>
@@ -366,12 +366,12 @@ EPIC completion metadata
       <table class="controls">
         <thead><tr><th scope="col">控制面</th><th scope="col">目前機制</th><th scope="col">限制／例外</th></tr></thead>
         <tbody>
-          <tr><td>合併／卡片完成</td><td><code>repo protect</code> 建立 <code>devflow</code> ruleset，以 <code>devflow-ci</code> 與 <code>devflow-judgment</code> 為 required check，不允許 bypass；PR completion contract 核對 exact head。<code>devflow-judgment</code> 由 tick 與 reviewer 的 <code>check pr</code> 寫入：沒有疑慮或 advisor <code>ok</code> 才是 success，所以疑慮未解決前 PR 卡完成不了。devops 只用 <code>devflow ship merge</code> 合併：再判斷一次 PR 目前的 head + 標題 + 說明，API 失敗、沒有 advisor <code>ok</code>、判斷後 PR 被改都拒絕，通過才以 <code>--match-head-commit</code> 合併。</td><td>需要成功接入並設置 contract；已接入的 repo 要重跑 <code>repo protect</code>。<code>devflow-judgment</code> 用 builder token 寫入，agent 拿得到，所以擋得住漏做檢查，擋不住刻意偽造。只改說明不改 head，tick 重判前舊的 success 還在，直接 <code>gh pr merge</code> 擋不到。獨立 reviewer 是角色流程要求，不代表所有 repo 都有平台強制的 required approval。</td></tr>
-          <tr><td>計畫與 AC 判讀</td><td>規則加 Decisions API 檢查；變動才重新檢查，重複疑慮不重複建 ADV。逐條驗收由 orchestrator 對證據負責。</td><td>檢查工具出錯只記錄、不擋流程；模型判讀不是數學保證。程式碼中的失敗回傳與 GitHub required checks 才是相應的執行閘門。</td></tr>
-          <tr><td>驗收涵蓋範圍</td><td>EPIC 每條 AC 的情境由 developer 寫成可執行情境（UI/API 用 Playwright，CLI/函式庫用 <code>verify.sh</code> 的 <code>scenario</code>）；PR 全跑並在 base 紅燈、整合 run 全跑、部署後跑 smoke。</td><td>PR 自己的 <code>ci.yml</code>／<code>acceptance.py</code> 可被改寫：身分核對擋得住舊版本與別的 EPIC，擋不住刻意偽造。</td></tr>
-          <tr><td>規則與教訓</td><td>CI <code>check</code> job（在 <code>devflow-ci</code> 的 needs）：每條規則先用自帶的錯誤範例自測，再掃描程式；豁免必須引用存在的教訓，教訓的 ref 必須指到真實的規則或檔案。PR 上：<code>fix:</code>／<code>revert:</code> PR 必須帶 <code>Lesson:</code> 或 <code>No-lesson:</code>；同一根因再出現要更新原教訓；新教訓的規則或測試必須在修正前的程式上失敗，log 印出每筆證明。Hermes 主機另外判斷 PR：改到 gate 檔案一律送 advisor；Decisions 判斷修 bug 沒標 <code>fix:</code>、<code>No-lesson</code>／<code>No-proof</code> 理由不成立、教訓沒對準這次的錯，標出就送 advisor 並擋合併。</td><td>規則是逐行模式比對，不是語意分析；<code>journey</code> 教訓不做自動證明，只由 Decisions 與 advisor 判斷。CI 跑的是 PR 自己的檢查程式，所以放寬檢查要靠主機的 gate 檔案偵測與 advisor 擋。模型判斷只負責送 advisor，不負責放行。agent 帳號與人的帳號未分開前，無法做成只有人能核准的權限關卡。</td></tr>
-          <tr><td>執行身分／網路</td><td>builder 與 reviewer 使用不同 GitHub 帳號；部署在主機 <code>devflow</code> 使用者的 rootless Docker，服務綁 <code>127.0.0.1</code>。</td><td>不是完整的權限隔離證明：兩帳號都有 push 權限，developer 的 git／gh 原生升權自動核准。任何有 push 權限的帳號都能在分支上寫 workflow 跑在 self-hosted runner，等同主機 <code>devflow</code> 使用者與共用 Docker 的權限；workflow 內的條件只防誤用。對外 proxy、TLS、DNS 不在範本契約內。</td></tr>
-          <tr><td>回滾與資料</td><td>成功部署標記 <code>:live</code>，up、health 或 verify 失敗時先採證，再用它恢復應用映像。</td><td>沒有上一版就無法回滾。回滾只重驗 health，不還原資料庫、volume、schema 或環境設定。診斷 log 的遮罩是盡力而為，artifact 保留 7 天。</td></tr>
+          <tr><td>合併／卡片完成</td><td>作者在原卡送審，goal gate 不是獨立核准。<code>ship merge</code> 核對 exact-head CI、同版獨立 review、judgment 與分支保護。</td><td>保護檔需操作者的 repo／PR／SHA 請求記錄，非 EPIC 自述。缺 native completion contract、ruleset 不支援或無法讀回時停止，不以無契約卡代替。</td></tr>
+          <tr><td>計畫與 AC 判讀</td><td>規則查結構與範圍；計畫語意檢查依租戶模式。最終針對每條 AC 判讀證據，不以總體「看起來正確」結卡。</td><td>必要模型不可用就未判定；不換 provider，未判定不得宣稱 PASS。</td></tr>
+          <tr><td>驗收涵蓋範圍</td><td>非空 Given/When/Then 情境驗真實成品；PR 有 base 對照、目前 SHA 有完整隔離整合 run。人工 AC 另附可查的非空證據。</td><td>版本與 artifact 身分可核對，但不能證明 PR 自己編寫的斷言充分；尚需審查實際操作與使用者可見結果。</td></tr>
+          <tr><td>規則與教訓</td><td>CI 的 <code>check</code> 驗規則正反例、掃描實際變動與 lesson。<code>quality</code> 執行 repo 明定的原生 lint，<code>test</code> 留下實際案例報告。</td><td>逐行 regex 與品質指標都不能取代原生 lint；缺命令、沒有實際測試或證據為空不能算成功。</td></tr>
+          <tr><td>執行身分／網路</td><td>租戶分設 builder、reviewer、judgment。部署只在另獲具體授權後由受保護的環境執行。</td><td>角色名稱、不同設定目錄與 workflow 條件不是 OS 隔離；不可在有寫入或部署憑證的環境執行未受信任的 PR 程式。</td></tr>
+          <tr><td>回滾與資料</td><td>候選版本啟動／健康／來源讀回失敗即保留失敗；使用前一個成功 release 的確切映像與設定嘗試恢復。</td><td>無已知良好 release 時不能保證回滾；不回復資料庫或 volume。恢復結果和本次候選部署結果分開。</td></tr>
           <tr><td>供應鏈／發布</td><td>PR 與 VM 使用相同 compose 契約；CI quality 工具在 GitHub-hosted runner，以唯讀 token 與固定 commit 執行。</td><td>VM 會重新 build，尚非 build-once／promote-by-digest；也未定義映像簽章、來源證明、漸進發布或停機時間保證。</td></tr>
         </tbody>
       </table>
@@ -380,14 +380,14 @@ EPIC completion metadata
       <summary>工程師接入一個 repo 時，要確認什麼？</summary>
       <ul>
         <li>建立 repo／board、接入契約與 runner；新專案先有可啟動骨架，既有 repo 先比對 <code>devflow contract</code> 列出的差異。</li>
-        <li>替換範本的 test、啟動與 health 設定；為每個情境編寫真實的 Given/When/Then。不要只保留預設 health 就宣稱行為驗收完成。</li>
-        <li>確認 required checks、completion contract、兩個 GitHub 身分與部署環境設定；不需要部署的專案明確選擇不走服務部署路徑。</li>
-        <li>先走一個真實小變更，檢查 PR／部署兩份 artifact，再確認失敗時的回復與人工處理方式。這份 HTML 不會執行任何接入或部署命令。</li>
+        <li>設定 repo 的原生 lint、產生 JUnit 的測試命令與真實 Given/When/Then 情境。在 CI 隔離環境驗收，不對正式服務跑 AC。</li>
+        <li>確認 required checks、completion contract 與三個獨立身分。不部署設 <code>DEVFLOW_DEPLOY=false</code>；部署或正式操作均需租戶指定的受保護環境與本次獨立核准。</li>
+        <li>從該 SHA 的 CI 與讀回核對實際結果；本頁不執行接入、審查、合併或部署命令。</li>
       </ul>
     </details>
     <details>
       <summary>模型與技能為什麼沒有放進主圖？</summary>
-      <p>角色責任與交付契約比模型名稱穩定。目前 <code>roles.json</code> 指定 developer 使用 Codex app-server 的 <code>gpt-6.1-sol</code>（推理強度 high）；reviewer／Advisor 使用 <code>claude-opus-5.5</code>，reviewer 有 Codex fallback。實際可用性取決於 provider、登入帳號與 Codex 版本。技能分配請以角色表為準，模型切換不改變 AC 與證據責任。</p>
+      <p>角色責任由 <code>roles.json</code> 定義；模型、provider 與主機來自不入版控的租戶設定（<code>DEVFLOW_CONFIG</code> 或 <code>$DEVFLOW_ROOT/config.json</code>）。必需設定或憑證缺失時停止；配額不足不換模型。這份圖不代表特定租戶已安裝或驗證。</p>
     </details>
   </section>
 
@@ -400,7 +400,7 @@ EPIC completion metadata
       <a href="skills/devflow-orchestrate/SKILL.md">Orchestrator 契約</a>
       <a href="skills/devflow-review/SKILL.md">Reviewer 契約</a>
       <a href="templates/repo/.github/workflows/ci.yml">PR CI 範本</a>
-      <a href="templates/repo/.github/workflows/quality.yml">Quality workflow（不擋）</a>
+      <a href="templates/repo/.github/workflows/quality.yml">獨立 metrics workflow（參考）</a>
       <a href="templates/repo/.github/workflows/deploy.yml">Deploy workflow</a>
       <a href="templates/repo/.devflow/deploy.sh">deploy.sh</a>
       <a href="templates/repo/.devflow/verify.sh">verify.sh</a>

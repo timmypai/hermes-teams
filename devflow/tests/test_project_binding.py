@@ -130,12 +130,29 @@ class Binding(unittest.TestCase):
         self.assertEqual("p_gone", self.stops())
 
     def test_doctor_reports_without_writing(self):
+        # Binding is local. With no configured identity the *overall* doctor must still refuse,
+        # without contacting GitHub or turning a bound project into a claim of readiness.
+        judgment_dir = self.df.ROLES["gh"]["judgment"]
+        self.df.ROLES["gh"]["judgment"] = ""
         with self.assertRaises(SystemExit) as exit_:
             self.df.cmd_repo_doctor(type("A", (), {"slug": SLUG})())
         self.assertEqual(1, exit_.exception.code)
         self.assertEqual([], self.writes)
         self.df.bind_project(SLUG)
         self.writes.clear()
+        with self.assertRaises(SystemExit) as unverified:
+            self.df.cmd_repo_doctor(type("A", (), {"slug": SLUG})())
+        self.assertEqual(unverified.exception.code, 1)
+        project, actions, problems = self.df.binding_plan(SLUG)
+        self.assertEqual((project["id"], actions, problems), ("p_new", [], []))
+        # The positive doctor regression uses role identities, not a site login.
+        self.df.ROLES["gh"]["judgment"] = judgment_dir
+        self.df.gh_login = lambda role: {"builder": "author", "reviewer": "reviewer", "judgment": "judge"}[role]
+        config = self.clone / ".devflow" / "config.env"
+        config.parent.mkdir()
+        config.write_text("DEVFLOW_DEPLOY=false\n")
+        for rel in self.df.standard_lib.required_standard_files({"DEVFLOW_DEPLOY": "false"}):
+            shutil.copy2(self.df.TEMPLATE / rel, self.clone / rel)
         self.df.cmd_repo_doctor(type("A", (), {"slug": SLUG})())
         self.assertEqual([], self.writes)
 

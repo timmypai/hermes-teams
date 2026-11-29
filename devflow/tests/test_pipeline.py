@@ -17,7 +17,10 @@ if str(KIT) not in sys.path:
 
 from lib import pipeline as pipe_lib  # noqa: E402
 from lib import policy as policy_lib  # noqa: E402
+from local_project import install_project_checks  # noqa: E402
+from test_acceptance_cli import FakeGitHub, wf_run  # noqa: E402
 from test_judgment import REPO, load_devflow  # noqa: E402
+from test_kanban_writes import native_interpreter  # noqa: E402
 
 
 class DeclarativePipelineSpec(unittest.TestCase):
@@ -70,6 +73,15 @@ class DeclarativePipelineSpec(unittest.TestCase):
             self.assertTrue(spec["valid"], spec)
             self.assertFalse(pipe_lib.requires_ship_for_epic(spec, mode_cfg))
             self.assertFalse(pipe_lib.requires_scenarios_for_epic(spec, mode_cfg))
+
+    def test_empty_stop_after_never_selects_a_stage(self) -> None:
+        for body in ("Stop-After:", "Stop-After： \t\r\naccept\n", "Stop-After: ci\nStop-After:\n"):
+            with self.subTest(body=body):
+                spec = pipe_lib.parse_epic_pipeline(body, self.policy)
+                self.assertTrue(spec["has_explicit_stop"])
+                self.assertFalse(spec["valid"])
+                self.assertEqual(spec["active_steps"], [])
+                self.assertTrue(any("Stop-After" in p for p in spec["problems"]))
 
     def test_invalid_pipeline_step_or_reversed_bounds_fail_closed(self) -> None:
         mode_cfg = policy_lib.mode_config(self.policy, "deliver")
@@ -251,7 +263,7 @@ class BinDevflowPipelineIntegration(unittest.TestCase):
                     dev_goal: bool = True, with_ship: bool = False) -> dict:
         epic_body = (
             f"{epic_header}## 目標\n修好 API\n\n## 驗收\n- AC-1 [api] 回傳 200\n"
-            "  - S1 [smoke]\n    - Given ready\n    - When GET /ok\n    - Then 200\n"
+            "  - S1 驗證回應\n    - Given ready\n    - When GET /ok\n    - Then 200\n"
         )
         dev_body = (
             f"## 目標\n修 /ok\n\n## 本卡完成\n{self.df.DONE_TEXT}\n\n"
@@ -286,6 +298,21 @@ class BinDevflowPipelineIntegration(unittest.TestCase):
         self.assertEqual([f for f in self.df.plan_rules("b", "t_ep1", paused_sched) if f.startswith("t_dev1:")], [])
         paused_wait = self._base_cards("Mode: deliver\n", dev_status="blocked", dev_block="needs_input", dev_goal=False)
         self.assertEqual([f for f in self.df.plan_rules("b", "t_ep1", paused_wait) if f.startswith("t_dev1:")], [])
+
+    def test_empty_stop_after_blocks_manual_and_automatic_pr_review(self) -> None:
+        from unittest import mock
+
+        cards = self._base_cards("Stop-After:\n")
+        cards["t_dev1"].update(assignee="reviewer", status="review")
+        df = self.df
+        df.kanban = lambda board, cmd, tid, *args: json.dumps({"task": cards[tid]})
+        with mock.patch.dict("os.environ", HERMES_KANBAN_TASK="t_dev1"), mock.patch.object(df, "gate") as gate:
+            with contextlib.redirect_stderr(io.StringIO()) as err, self.assertRaises(SystemExit):
+                df.cmd_check_pr(types.SimpleNamespace(board="b", pr=7))
+            self.assertIn("Stop-After", err.getvalue())
+            with mock.patch.object(df, "card_pr", return_value=7):
+                self.assertFalse(df.tick_prs("b", REPO, list(cards.values())))
+            gate.assert_not_called()
 
     def test_plan_rules_rejects_invalid_stop_after(self) -> None:
         cards = self._base_cards("Mode: deliver\nStop-After: made_up\n")
@@ -349,7 +376,7 @@ class BinDevflowPipelineIntegration(unittest.TestCase):
 
         epic_body = (
             "Mode: deliver\nStop-After: design\n## 目標\n先定案再施工\n\n## 驗收\n- AC-1 [api] 回傳 200\n"
-            "  - S1 [smoke]\n    - Given ready\n    - When GET /ok\n    - Then 200\n"
+            "  - S1 驗證回應\n    - Given ready\n    - When GET /ok\n    - Then 200\n"
         )
         arch_body = "## 目標\n設計邊界\nEPIC: t_ep1\n"
         dev_body = f"## 目標\n實作\n\n## 本卡完成\n{df.DONE_TEXT}\n\n## 驗收\n覆蓋：AC-1\nAllowed-Scope: app/**\nEPIC: t_ep1\n"
@@ -463,7 +490,7 @@ class BinDevflowPipelineIntegration(unittest.TestCase):
         # Advance from Stop-After: ci -> Stop-After: review preserves live [DEV]/[OPS] card in review lane
         adv_epic_body = (
             "Mode: deliver\nStop-After: ci\n## 目標\n進到 review\n\n## 驗收\n- AC-1 [api] 200\n"
-            "  - S1 [smoke]\n    - Given a\n    - When b\n    - Then c\n"
+            "  - S1 驗證回應\n    - Given a\n    - When b\n    - Then c\n"
         )
         adv_cards = {
             "t_ep1": {"id": "t_ep1", "title": "[EPIC] API fix", "status": "todo", "assignee": "orchestrator",
@@ -488,7 +515,7 @@ class BinDevflowPipelineIntegration(unittest.TestCase):
         # 2. _maybe_mark_slice_paused stamps Paused-At: ci idempotently once [DEV] completes
         epic_body = (
             "Mode: deliver\nStop-After: ci\n## 目標\n只做到 ci\n\n## 驗收\n- AC-1 [api] 200\n"
-            "  - S1 [smoke]\n    - Given a\n    - When b\n    - Then c\n"
+            "  - S1 驗證回應\n    - Given a\n    - When b\n    - Then c\n"
         )
         dev_done = {"id": "t_dev1", "title": "[DEV] d", "status": "done", "body": "EPIC: t_ep1\n"}
         cards_slice = {"t_ep1": {"id": "t_ep1", "title": "[EPIC] e", "status": "todo", "body": epic_body}, "t_dev1": dev_done}
@@ -510,26 +537,41 @@ class BinDevflowPipelineIntegration(unittest.TestCase):
         # 3. Setup SQLite DB for cmd_pr_submit, tick_prs, and cmd_ship_merge boundary checks
         db = board_dir / "kanban.db"
         repo_dir = self.root / "repo"
+        import subprocess
+
+        def git(*args):
+            subprocess.run(["git", "-C", str(repo_dir), *args], check=True, capture_output=True)
+
+        git("init", "-q", "-b", "main")
+        git("config", "user.name", "Tester")
+        git("config", "user.email", "test@example.com")
+        (repo_dir / "app").mkdir()
+        app = repo_dir / "app" / "a.py"
+        app.write_text("X = 1\n", encoding="utf-8")
+        install_project_checks(repo_dir, "from app.a import X\n\ndef test_app_value():\n    assert X >= 2\n")
+        git("add", ".")
+        git("commit", "-qm", "base")
+        app.write_text("X = 2\n", encoding="utf-8")
+        git("commit", "-qam", "feat: update app value")
         conn = sqlite3.connect(db)
         conn.executescript("""
             CREATE TABLE tasks (id TEXT PRIMARY KEY, title TEXT, body TEXT, status TEXT, block_kind TEXT, assignee TEXT, completion_contract TEXT);
             CREATE TABLE task_runs (id INTEGER PRIMARY KEY, task_id TEXT, status TEXT, metadata TEXT);
         """)
         conn.execute("INSERT INTO tasks VALUES ('t_ep1', '[EPIC] e', 'Mode: deliver\nStop-After: implement\n## 目標\nx\n', 'todo', NULL, 'orchestrator', NULL)")
-        conn.execute("INSERT INTO tasks VALUES ('t_dev1', '[DEV] d', 'EPIC: t_ep1\n', 'running', NULL, 'developer', ?)", (REPO,))
+        conn.execute("INSERT INTO tasks VALUES ('t_dev1', '[DEV] d', ?, 'running', NULL, 'developer', ?)",
+                     ("Allowed-Scope: app/**\nEPIC: t_ep1\n", REPO))
         conn.commit()
         conn.close()
 
         # cmd_pr_submit blocks push/PR when Stop-After: implement
-        df._run_card_preflight = lambda a, **kw: ({}, {"ok": True, "checks": {}, "findings": []}, repo_dir, "Kanban: t_dev1")
-        with mock.patch.object(df.preflight_lib, "_git", return_value=types.SimpleNamespace(returncode=0, stdout="feat/x\n", stderr="")), \
-             mock.patch.object(df, "run", return_value=types.SimpleNamespace(returncode=0, stdout="[]", stderr="")), \
+        with mock.patch.object(df, "run", return_value=types.SimpleNamespace(returncode=0, stdout="[]", stderr="")), \
              contextlib.redirect_stdout(io.StringIO()) as buf:
             with self.assertRaises(SystemExit) as ctx:
                 df.cmd_pr_submit(types.SimpleNamespace(
-                    slug="b", task="t_dev1", dir=str(repo_dir), base=None,
+                    slug="b", task="t_dev1", dir=str(repo_dir), base="HEAD~1",
                     pr_title="feat: x", pr_body="Kanban: t_dev1", pr_body_file=None,
-                    no_test=True, allow_dirty=True, dry_run=True,
+                    no_test=False, allow_dirty=False, dry_run=True,
                 ))
         self.assertEqual(ctx.exception.code, 1)
         self.assertEqual(json.loads(buf.getvalue())["stage"], "pipeline_stop")
@@ -551,6 +593,9 @@ class BinDevflowPipelineIntegration(unittest.TestCase):
             c.execute("UPDATE tasks SET body = 'Mode: deliver\nStop-After: review\n## 目標\nx\n' WHERE id = 't_ep1'")
         df.pr_meta = lambda r, n: {"state": "OPEN", "headRefOid": "a" * 40, "title": "t", "body": "Kanban: t_dev1"}
         df.deploy_readiness = lambda s: []
+        gh = FakeGitHub(df)
+        gh.runs["ci.yml"] = [wf_run(7, "ci.yml", "pull_request", "a" * 40, "feature", pr=7)]
+        df.run = gh.run
         df.review_problem = lambda *a: None
         df.resolve_pr_judgment_inputs = lambda *a: ({"epic_id": "t_ep1", "card_id": "t_dev1"}, {}, "fp1")
         df.gate = lambda *a: ({"fingerprint": "fp1", "findings": [], "needs_human_approval": False}, "ok")
@@ -578,7 +623,7 @@ class BinDevflowPipelineIntegration(unittest.TestCase):
         df = load_devflow(self.root)
         epic_body = (
             "Mode: deliver\nStop-After: ci\n## 目標\n只先跑到 CI\n\n## 驗收\n- AC-1 [api] 200\n"
-            "  - S1 [smoke]\n    - Given ready\n    - When GET /ok\n    - Then 200\n"
+            "  - S1 驗證回應\n    - Given ready\n    - When GET /ok\n    - Then 200\n"
         )
         dev_body = (
             f"## 目標\n修\n\n## 本卡完成\n{df.DONE_TEXT}\n\n"
@@ -644,33 +689,27 @@ class BinDevflowPipelineIntegration(unittest.TestCase):
 
         cards = df.plan_cards("b", "t_ep1")
         ep_pipe = pipe_lib.parse_epic_pipeline(cards["t_ep1"]["body"], df.POLICY, epic_mode="deliver")
+        gh = FakeGitHub(df)
+        df.run = gh.run
+        successful = wf_run(103, "ci.yml", "pull_request", head_sha, "feature", attempt=2, pr=7)
 
         # 1. Pending CI -> does NOT stamp Paused-At: ci and signals retry
-        with mock.patch.object(df, "pr_meta", return_value={"state": "OPEN", "headRefOid": head_sha}), \
-             mock.patch.object(df, "workflow_runs", return_value=[{
-                 "id": 101, "path": ".github/workflows/ci.yml", "event": "pull_request",
-                 "head_sha": head_sha, "status": "in_progress", "conclusion": None,
-             }]):
+        gh.runs["ci.yml"] = [{**successful, "id": 101, "status": "in_progress", "conclusion": None}]
+        with mock.patch.object(df, "pr_meta", return_value={"state": "OPEN", "headRefOid": head_sha}):
             retry_flags: list[bool] = []
             self.assertFalse(df._maybe_mark_slice_paused("b", "t_ep1", cards, ep_pipe, retry_out=retry_flags))
             self.assertTrue(retry_flags)
             self.assertEqual(edits, [])
 
         # 2. Failed CI -> does NOT stamp Paused-At: ci
-        with mock.patch.object(df, "pr_meta", return_value={"state": "OPEN", "headRefOid": head_sha}), \
-             mock.patch.object(df, "workflow_runs", return_value=[{
-                 "id": 102, "path": ".github/workflows/ci.yml", "event": "pull_request",
-                 "head_sha": head_sha, "status": "completed", "conclusion": "failure",
-             }]):
+        gh.runs["ci.yml"] = [{**successful, "id": 102, "conclusion": "failure"}]
+        with mock.patch.object(df, "pr_meta", return_value={"state": "OPEN", "headRefOid": head_sha}):
             self.assertFalse(df._maybe_mark_slice_paused("b", "t_ep1", cards, ep_pipe))
             self.assertEqual(edits, [])
 
         # 3. Exact-head CI succeeded with DEV in review -> stamps Paused-At: ci and skips tick_prs gate
-        with mock.patch.object(df, "pr_meta", return_value={"state": "OPEN", "headRefOid": head_sha}), \
-             mock.patch.object(df, "workflow_runs", return_value=[{
-                 "id": 103, "path": ".github/workflows/ci.yml", "event": "pull_request",
-                 "head_sha": head_sha, "status": "completed", "conclusion": "success",
-             }]):
+        gh.runs["ci.yml"] = [successful]
+        with mock.patch.object(df, "pr_meta", return_value={"state": "OPEN", "headRefOid": head_sha}):
             self.assertTrue(df._maybe_mark_slice_paused("b", "t_ep1", cards, ep_pipe))
         self.assertEqual(len(edits), 1)
         self.assertIn("Paused-At: ci", cards["t_ep1"]["body"])
@@ -730,9 +769,7 @@ class BinDevflowPipelineIntegration(unittest.TestCase):
             subprocess.run(["git", "-C", str(repo_dir), "config", cfg_k, cfg_v], check=True, capture_output=True)
         (repo_dir / "app").mkdir(parents=True, exist_ok=True)
         (repo_dir / "app" / "a.py").write_text("X = 1\n", encoding="utf-8")
-        check_sh = repo_dir / ".devflow" / "check.sh"
-        check_sh.write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
-        check_sh.chmod(0o755)
+        install_project_checks(repo_dir, "from app.a import X\n\ndef test_app_value():\n    assert X >= 2\n")
         subprocess.run(["git", "-C", str(repo_dir), "add", "."], check=True, capture_output=True)
         subprocess.run(["git", "-C", str(repo_dir), "commit", "-m", "chore: base"], check=True, capture_output=True)
         subprocess.run(["git", "-C", str(repo_dir), "remote", "add", "origin", str(remote)], check=True, capture_output=True)
@@ -749,7 +786,7 @@ class BinDevflowPipelineIntegration(unittest.TestCase):
             "Mode: deliver\nStart-At: implement\nStop-After: implement\n"
             "## 目標\n只先完成本機實作\n\n"
             "## 驗收\n- AC-1 [api] 回傳 200\n"
-            "  - S1 [smoke]\n    - Given ready\n    - When GET /ok\n    - Then 200\n"
+            "  - S1 驗證回應\n    - Given ready\n    - When GET /ok\n    - Then 200\n"
         )
         dev_body = (
             f"## 目標\n修\n\n## 本卡完成\n{df.DONE_TEXT}\n\n"
@@ -866,7 +903,7 @@ class BinDevflowPipelineIntegration(unittest.TestCase):
         with contextlib.redirect_stdout(buf_cp):
             df.cmd_checkpoint(types.SimpleNamespace(
                 slug="b", task="t_dev1", dir=str(repo_dir), base=None,
-                no_test=False, test=[], summary="updated app/a.py",
+                summary="updated app/a.py",
             ))
         cp_out = json.loads(buf_cp.getvalue())
         self.assertTrue(cp_out["ok"])
@@ -874,7 +911,7 @@ class BinDevflowPipelineIntegration(unittest.TestCase):
         self.assertTrue(cp_out["local_only"])
         self.assertEqual(cp_out["head_sha"], head_sha)
         self.assertEqual(cp_out["changed_files"], ["app/a.py"])
-        self.assertEqual(cp_out["tests"], ["check.sh=pass"])
+        self.assertEqual(cp_out["tests"], ["check.sh=pass", "quality.sh=pass", "test.sh=pass"])
         self.assertTrue(cp_out["block_reason"].startswith("pipeline-implement-checkpoint:t_ep1"))
 
         # Check handoff passes as implement_local (auto-detected & explicit --step), while full implement still requires PR
@@ -945,16 +982,20 @@ class BinDevflowPipelineIntegration(unittest.TestCase):
              contextlib.redirect_stdout(io.StringIO()), self.assertRaises(SystemExit) as ctx_cp_ci:
             df.cmd_checkpoint(types.SimpleNamespace(
                 slug="b", task="t_dev1", dir=str(repo_dir), base=None,
-                no_test=False, test=[], summary="",
+                summary="",
             ))
         self.assertEqual(ctx_cp_ci.exception.code, 1)
 
         pr_calls: list[list[str]] = []
         pr_created = False
+        ci_gh = FakeGitHub(df)
+        successful = wf_run(502, "ci.yml", "pull_request", head_sha, "wt/t_dev1", attempt=2, pr=99)
 
         def fake_gh_submit(cmd, gh=None, check=True, cwd=None, input=None):
             nonlocal pr_created
             pr_calls.append(list(cmd))
+            if cmd[:2] == ["gh", "api"]:
+                return ci_gh.run(cmd, gh=gh, check=check, cwd=cwd, input=input)
             if cmd[:3] == ["gh", "pr", "list"]:
                 if not pr_created:
                     return types.SimpleNamespace(returncode=0, stdout="[]", stderr="")
@@ -1014,31 +1055,25 @@ class BinDevflowPipelineIntegration(unittest.TestCase):
                 os.environ.pop("HERMES_KANBAN_TASK", None)
 
         # 9b. Stop-After: ci checkpoint fails closed if ci.yml is not completed/success yet
+        ci_gh.runs["ci.yml"] = [{**successful, "id": 501, "status": "in_progress", "conclusion": None}]
         buf_ci_wait = io.StringIO()
         with mock.patch.object(df, "run", side_effect=fake_gh_submit), \
-             mock.patch.object(df, "workflow_runs", return_value=[{
-                 "id": 501, "path": ".github/workflows/ci.yml", "event": "pull_request",
-                 "head_sha": head_sha, "status": "in_progress", "conclusion": None,
-             }]), \
              contextlib.redirect_stdout(buf_ci_wait), self.assertRaises(SystemExit) as ctx_ci_wait:
             df.cmd_checkpoint(types.SimpleNamespace(
                 slug="b", task="t_dev1", dir=str(repo_dir), base=None,
-                no_test=False, test=[], summary="",
+                summary="",
             ))
         self.assertEqual(ctx_ci_wait.exception.code, 1)
         self.assertEqual(json.loads(buf_ci_wait.getvalue())["stage"], "ci_not_green")
 
         # 9c. Exact-head ci.yml green -> cmd_checkpoint records ci_checkpoint & pipeline-ci-checkpoint reason
+        ci_gh.runs["ci.yml"] = [successful]
         buf_ci_ok = io.StringIO()
         with mock.patch.object(df, "run", side_effect=fake_gh_submit), \
-             mock.patch.object(df, "workflow_runs", return_value=[{
-                 "id": 502, "path": ".github/workflows/ci.yml", "event": "pull_request",
-                 "head_sha": head_sha, "status": "completed", "conclusion": "success",
-             }]), \
              contextlib.redirect_stdout(buf_ci_ok):
             df.cmd_checkpoint(types.SimpleNamespace(
                 slug="b", task="t_dev1", dir=str(repo_dir), base=None,
-                no_test=False, test=[], summary="PR #99 CI green",
+                summary="PR #99 CI green",
             ))
         ci_ok = json.loads(buf_ci_ok.getvalue())
         self.assertTrue(ci_ok["ok"])
@@ -1054,10 +1089,7 @@ class BinDevflowPipelineIntegration(unittest.TestCase):
             c.commit()
         cards_ci_paused = df.plan_cards("b", "t_ep1")
         with mock.patch.object(df, "pr_meta", return_value={"state": "OPEN", "headRefOid": head_sha}), \
-             mock.patch.object(df, "workflow_runs", return_value=[{
-                 "id": 502, "path": ".github/workflows/ci.yml", "event": "pull_request",
-                 "head_sha": head_sha, "status": "completed", "conclusion": "success",
-             }]):
+             mock.patch.object(df, "run", side_effect=ci_gh.run):
             self.assertTrue(df._maybe_mark_slice_paused("b", "t_ep1", cards_ci_paused, pipe_lib.parse_epic_pipeline(
                 cards_ci_paused["t_ep1"]["body"], df.POLICY, epic_mode="deliver"
             )))
@@ -1094,10 +1126,6 @@ class BinDevflowPipelineIntegration(unittest.TestCase):
             subprocess.run(["git", "-C", str(repo_dir), "config", k, v], check=True, capture_output=True)
         (repo_dir / "app").mkdir(parents=True)
         (repo_dir / "app" / "x.py").write_text("X = 1\n", encoding="utf-8")
-        check_sh = repo_dir / ".devflow" / "check.sh"
-        check_sh.parent.mkdir(parents=True, exist_ok=True)
-        check_sh.write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
-        check_sh.chmod(0o755)
         subprocess.run(["git", "-C", str(repo_dir), "add", "."], check=True, capture_output=True)
         subprocess.run(["git", "-C", str(repo_dir), "commit", "-q", "-m", "init"], check=True, capture_output=True)
         subprocess.run(["git", "-C", str(repo_dir), "remote", "add", "origin", str(remote)], check=True, capture_output=True)
@@ -1118,14 +1146,15 @@ class BinDevflowPipelineIntegration(unittest.TestCase):
                 created_by TEXT, result TEXT, goal_mode INTEGER
             );
             CREATE TABLE task_links (parent_id TEXT, child_id TEXT);
-            CREATE TABLE task_runs (id INTEGER PRIMARY KEY, task_id TEXT, status TEXT, metadata TEXT);
-            CREATE TABLE task_events (id INTEGER PRIMARY KEY AUTOINCREMENT, task_id TEXT, kind TEXT, payload TEXT, created_at INTEGER);
+            CREATE TABLE task_runs (id INTEGER PRIMARY KEY, task_id TEXT, status TEXT, metadata TEXT, started_at INTEGER);
+            CREATE TABLE task_events (id INTEGER PRIMARY KEY AUTOINCREMENT, task_id TEXT, kind TEXT, payload TEXT,
+                created_at INTEGER, run_id INTEGER);
         """)
         epic_ship_body = (
             "Mode: deliver\nStop-After: ship\n"
             "## 目標\n停在出貨後等待人手動驗收\n\n"
             "## 驗收\n- AC-1 [api] 回傳 200\n"
-            "  - S1 [smoke]\n    - Given ok\n    - When GET /ok\n    - Then 200\n"
+            "  - S1 驗證回應\n    - Given ok\n    - When GET /ok\n    - Then 200\n"
         )
         arch_body = "## 目標\n架構\nEPIC: t_ep1\n"
         dev_body = f"## 目標\n改\n\n## 本卡完成\n{df.DONE_TEXT}\n\n## 驗收\n覆蓋：AC-1\nAllowed-Scope: app/x.py\nEPIC: t_ep1\n"
@@ -1139,7 +1168,7 @@ class BinDevflowPipelineIntegration(unittest.TestCase):
                      ("t_dev1", "[DEV] 實作", dev_body, "review", None, "reviewer", "worktree", str(repo_dir), REPO, "orchestrator", None, 1))
         conn.execute("INSERT INTO task_links VALUES ('t_ship1', 't_ep1')")
         conn.execute("INSERT INTO task_links VALUES ('t_arch1', 't_dev1')")
-        conn.execute("INSERT INTO task_runs VALUES (1, 't_arch1', 'done', ?)",
+        conn.execute("INSERT INTO task_runs (id, task_id, status, metadata, started_at) VALUES (1, 't_arch1', 'done', ?, 1)",
                      (json.dumps({"decisions": ["keep x.py"], "target_files": ["app/x.py", "app/y.py"]}),))
         conn.commit()
         conn.close()
@@ -1225,27 +1254,7 @@ class BinDevflowPipelineIntegration(unittest.TestCase):
                 ))
             self.assertEqual(resumed_ids, ["t_ep1"])
 
-        # 2b. PR #41 Findings #1 & #2: REAL hold_task_dependency(allow_review=True) + plan_cards() -> SQLite event lookup
-        # Test both inline hermes_py SQL script (via stubbed hermes_cli) and SQLite fallback, then release on advance to review.
-        import subprocess as _subproc
-        stub_pkg = self.root / "stub_hermes_cli"
-        (stub_pkg / "hermes_cli").mkdir(parents=True, exist_ok=True)
-        (stub_pkg / "hermes_cli" / "__init__.py").write_text("", encoding="utf-8")
-        (stub_pkg / "hermes_cli" / "kanban_db_connect.py").write_text(
-            "import sqlite3\ndef connect(p):\n    return sqlite3.connect(p)\n", encoding="utf-8",
-        )
-        (stub_pkg / "hermes_cli" / "kanban_db.py").write_text(
-            "import contextlib, json, time\n"
-            "@contextlib.contextmanager\n"
-            "def write_txn(c):\n"
-            "    with c:\n"
-            "        yield\n"
-            "def _append_event(c, tid, kind, payload):\n"
-            "    c.execute('INSERT INTO task_events (task_id, kind, payload, created_at) VALUES (?, ?, ?, ?)',\n"
-            "              (tid, kind, json.dumps(payload, ensure_ascii=False), int(time.time())))\n",
-            encoding="utf-8",
-        )
-
+        # Native hold events retain the review lane across reload and release on advance.
         with sqlite3.connect(db) as c:
             c.execute("DELETE FROM task_events WHERE task_id = 't_dev1'")
             c.execute("UPDATE tasks SET status = 'review', block_kind = NULL, assignee = 'reviewer' WHERE id = 't_dev1'")
@@ -1264,22 +1273,18 @@ class BinDevflowPipelineIntegration(unittest.TestCase):
             c.execute("INSERT INTO task_links VALUES ('t_arch1', 't_dev_sub')")
             c.commit()
 
-        # Path A: SQLite fallback via hold_out_of_slice_cards (HERMES_PY missing)
         ci_pipe_real = pipe_lib.parse_epic_pipeline("Mode: deliver\nStop-After: ci\n", df.POLICY, epic_mode="deliver")
+        active = df.plan_cards("b", "t_ep1")
+        dev_cards = {"t_dev1": active["t_dev1"], "t_dev_sub": active["t_dev_sub"]}
         with mock.patch.object(df, "HERMES_PY", str(self.root / "missing-hermes-py")):
-            df.hold_out_of_slice_cards("b", "t_ep1", {"t_ep1": df.plan_cards("b", "t_ep1")["t_ep1"], "t_dev1": df.plan_cards("b", "t_ep1")["t_dev1"]}, ci_pipe_real)
-
-        # Path B: Real inline hermes_py script execution against stubbed hermes_cli -> SQLite
-        def _run_with_stub_pkg(cmd, **kw):
-            env = dict(os.environ)
-            env["PYTHONPATH"] = str(stub_pkg) + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
-            return _subproc.run(cmd, env=env, text=True, capture_output=True, check=kw.get("check", True))
-
-        held_sub, fail_sub = df.kanban_adapter.hold_task_dependency(
-            _run_with_stub_pkg, sys.executable, df.BOARDS, "b", "t_dev_sub",
-            df.pipeline_stop_hold_reason("t_ep1", "ci"), allow_review=True,
-        )
-        self.assertTrue(held_sub and not fail_sub, (held_sub, fail_sub))
+            self.assertTrue(df.hold_out_of_slice_cards("b", "t_ep1", dev_cards, ci_pipe_real))
+        with sqlite3.connect(db) as c:
+            for tid in dev_cards:
+                self.assertEqual(c.execute("SELECT status, block_kind FROM tasks WHERE id = ?", (tid,)).fetchone(),
+                                 ("review", None), tid)
+                self.assertIsNone(c.execute("SELECT id FROM task_events WHERE task_id = ? AND kind = 'blocked'", (tid,)).fetchone(), tid)
+        with mock.patch.object(df, "HERMES_PY", native_interpreter()):
+            self.assertFalse(df.hold_out_of_slice_cards("b", "t_ep1", dev_cards, ci_pipe_real))
 
         with sqlite3.connect(db) as c:
             c.row_factory = sqlite3.Row
@@ -1363,7 +1368,7 @@ class BinDevflowPipelineIntegration(unittest.TestCase):
                 with contextlib.redirect_stdout(buf_m1), self.assertRaises(SystemExit) as cm1:
                     df.cmd_checkpoint(types.SimpleNamespace(
                         slug="b", task="t_dev1", dir=str(repo_dir), base=None,
-                        no_test=False, test=[], summary="",
+                        summary="",
                     ))
                 self.assertEqual(cm1.exception.code, 1)
                 self.assertEqual(json.loads(buf_m1.getvalue())["stage"], "worker_task_mismatch")
@@ -1383,16 +1388,14 @@ class BinDevflowPipelineIntegration(unittest.TestCase):
             else:
                 os.environ.pop("HERMES_KANBAN_TASK", None)
 
-        # --no-test + --test "fake" rejected when repo defines .devflow/check.sh (even outside worker env)
-        with mock.patch.object(df, "entry", return_value={"slug": "b", "repo": REPO, "path": str(repo_dir), "default_branch": "main"}):
-            buf_nt = io.StringIO()
-            with contextlib.redirect_stdout(buf_nt), self.assertRaises(SystemExit) as cm_nt:
-                df.cmd_checkpoint(types.SimpleNamespace(
-                    slug="b", task="t_dev1", dir=str(repo_dir), base=None,
-                    no_test=True, test=["fake -> pass"], summary="spoof",
-                ))
-            self.assertEqual(cm_nt.exception.code, 1)
-            self.assertEqual(json.loads(buf_nt.getvalue())["stage"], "test_required")
+        # The CLI rejects attempts to skip mandatory preflight or provide invented results.
+        for flags in (("--no-test",), ("--test", "fake -> pass")):
+            with self.subTest(flags=flags):
+                spoof = subprocess.run([sys.executable, str(KIT / "bin" / "devflow"), "checkpoint",
+                                        "b", "t_dev1", "--dir", str(repo_dir), *flags],
+                                       text=True, capture_output=True)
+                self.assertEqual(spoof.returncode, 2, spoof.stderr)
+                self.assertIn(f"unrecognized arguments: {flags[0]}", spoof.stderr)
 
         # 4. cmd_check_card and _validate_edit_op reject invalid [EPIC] headers & [DEV] narrowing away [ARCH] target_files
         buf_cc = io.StringIO()

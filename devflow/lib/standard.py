@@ -9,26 +9,23 @@ Project-specific differences belong strictly in `.devflow/config.env`, `Dockerfi
 from __future__ import annotations
 
 import hashlib
-import re
 from pathlib import Path
 from typing import Any
 
-from .policy import repo_allow_custom_delivery, repo_deploy_manual_only, repo_deploys
+from .policy import repo_allow_custom_delivery, repo_deploys
 
 STANDARD_CORE_FILES: tuple[str, ...] = (
     ".devflow/capture.sh",
     ".devflow/redact.py",
 )
+_DISPATCH_WORKFLOWS = (".github/workflows/deploy.yml", ".github/workflows/operate.yml")
 STANDARD_DEPLOY_FILES: tuple[str, ...] = (
     ".devflow/deploy.sh",
-    ".github/workflows/deploy.yml",
+    ".devflow/operate.sh",
+    ".devflow/authorize-environment.py",
+    *_DISPATCH_WORKFLOWS,
 )
 ALL_STANDARD_DELIVERY_FILES: tuple[str, ...] = STANDARD_CORE_FILES + STANDARD_DEPLOY_FILES
-
-_PUSH_TRIGGER_RE = re.compile(
-    r"^on:\n  push:\n    branches: \[[^\n]+\]\n  workflow_dispatch:\n",
-    re.M,
-)
 
 
 def _norm_text(text: str) -> str:
@@ -70,38 +67,24 @@ def dependent_standard_paths(
 ) -> list[str]:
     """Return canonical delivery paths that must be validated for `touched_paths`.
 
-    Includes any directly touched required file PLUS dependent canonical files when
-    `.devflow/config.env` changes declarative deployment settings (`DEVFLOW_DEPLOY`
-    or `DEVFLOW_DEPLOY_MANUAL_ONLY`), even if those dependent files were untouched.
+    A config change checks both dispatch-only workflows, even when deployment is disabled
+    (absent then is fine; an existing push trigger is not). Enabling deployment requires all files.
     """
     base = base_cfg or {}
     head = head_cfg or {}
-    req_set = set(required_standard_files(head))
-    paths: list[str] = [p for p in touched_paths if p in req_set]
+    paths = [p for p in touched_paths if p in ALL_STANDARD_DELIVERY_FILES]
     if ".devflow/config.env" in touched_paths:
-        base_deploy = repo_deploys(base)
-        head_deploy = repo_deploys(head)
-        base_manual = repo_deploy_manual_only(base)
-        head_manual = repo_deploy_manual_only(head)
-        if head_deploy and not base_deploy:
-            for p in STANDARD_DEPLOY_FILES:
-                if p not in paths:
-                    paths.append(p)
-        if head_deploy and (head_manual != base_manual):
-            if ".github/workflows/deploy.yml" not in paths:
-                paths.append(".github/workflows/deploy.yml")
+        dependencies = STANDARD_DEPLOY_FILES if repo_deploys(head) and not repo_deploys(base) else _DISPATCH_WORKFLOWS
+        paths.extend(p for p in dependencies if p not in paths)
     return paths
 
 
-def render_standard_file(template_dir: Path, rel: str, *, repo_cfg: dict[str, str] | None = None) -> str | None:
-    """Render the canonical template text for `rel`, applying declarative trigger options (no hardcoding)."""
+def render_standard_file(template_dir: Path, rel: str) -> str | None:
+    """Canonical delivery files are identical across projects; config never changes a trigger."""
     src = template_dir / rel
     if not src.is_file():
         return None
-    text = src.read_text(encoding="utf-8")
-    if rel == ".github/workflows/deploy.yml" and repo_deploy_manual_only(repo_cfg or {}):
-        text = _PUSH_TRIGGER_RE.sub("on:\n  workflow_dispatch:\n", text, count=1)
-    return _norm_text(text)
+    return _norm_text(src.read_text(encoding="utf-8"))
 
 
 def check_standard_delivery_contents(
@@ -115,13 +98,16 @@ def check_standard_delivery_contents(
     cfg = repo_cfg or {}
     custom_allowed = repo_allow_custom_delivery(cfg)
     req = required_standard_files(cfg)
-    targets = [p for p in req if only_paths is None or p in set(only_paths)]
+    targets = [p for p in ALL_STANDARD_DELIVERY_FILES if (only_paths is None or p in only_paths)
+               and (p in req or actual_by_path.get(p) is not None)]
     missing: list[str] = []
     drifted: list[str] = []
     checked: list[str] = []
+    findings: list[str] = []
     for rel in targets:
-        expected = render_standard_file(template_dir, rel, repo_cfg=cfg)
+        expected = render_standard_file(template_dir, rel)
         if expected is None:
+            findings.append(f"缺少 kit 公版範本：{rel}；無法驗證交付檔")
             continue
         checked.append(rel)
         got = actual_by_path.get(rel)
@@ -130,7 +116,8 @@ def check_standard_delivery_contents(
         elif _norm_text(got) != expected:
             drifted.append(rel)
 
-    findings: list[str] = []
+    if custom_allowed and any(p in _DISPATCH_WORKFLOWS or p == ".devflow/authorize-environment.py" for p in missing + drifted):
+        findings.append("自訂交付不能略過公版 dispatch-only workflow 或環境授權檢查")
     if not custom_allowed:
         if missing:
             findings.append(
@@ -159,8 +146,7 @@ def check_standard_delivery_dir(
     repo_cfg: dict[str, str] | None = None,
     only_paths: list[str] | None = None,
 ) -> dict[str, Any]:
-    req = required_standard_files(repo_cfg)
-    targets = [p for p in req if only_paths is None or p in set(only_paths)]
+    targets = [p for p in ALL_STANDARD_DELIVERY_FILES if only_paths is None or p in only_paths]
     actual: dict[str, str | None] = {}
     for rel in targets:
         p = repo_dir / rel
@@ -177,10 +163,13 @@ def sync_standard_files(
     """Restore/upgrade canonical delivery files in `repo_dir` without touching project-owned files."""
     updated: list[str] = []
     unchanged: list[str] = []
-    for rel in required_standard_files(repo_cfg):
-        expected = render_standard_file(template_dir, rel, repo_cfg=repo_cfg)
-        if expected is None:
+    req = required_standard_files(repo_cfg)
+    for rel in ALL_STANDARD_DELIVERY_FILES:
+        if rel not in req and not (repo_dir / rel).exists():
             continue
+        expected = render_standard_file(template_dir, rel)
+        if expected is None:
+            raise FileNotFoundError(f"missing kit delivery template: {template_dir / rel}")
         out = repo_dir / rel
         if out.is_file() and _norm_text(out.read_text(encoding="utf-8", errors="replace")) == expected:
             unchanged.append(rel)
