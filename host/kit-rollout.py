@@ -214,16 +214,28 @@ def check_space(source, destination_parent, source_bytes):
 
 
 def copy_data(source, destination, source_bytes):
+    started = time.monotonic()
+    progress = destination.with_name(f".{destination.name}.copy-phase")
+
+    def enter(phase):
+        progress.write_text(f"{phase} {int(time.monotonic() - started)}\n", encoding="ascii")
+
+    enter("capacity")
     check_space(source, destination.parent, source_bytes)
+    enter("source-fingerprint")
     before = fingerprint(source)
+    enter("archive-copy")
     command("archive-preserving filesystem copy", [CP, "-a", "--one-file-system", "--reflink=never",
             "--sparse=always", "--", source, destination], timeout=LONG)
+    enter("copy-fingerprint")
     require(fingerprint(destination) == before, "staged data does not match stopped controller data")
+    enter("remove-stale-sockets")
     # A socket has no persistent payload. Retain the original inode for
     # rollback, but let the new controller create fresh endpoints.
     for path, item in tree_entries(destination):
         if stat.S_ISSOCK(item.st_mode):
             path.unlink()
+    enter("complete")
     return before
 
 
@@ -749,8 +761,26 @@ class Rollout:
             self.maintenance_started = True
             self.stop()
             self.wait_port_down()
-            self.old_fingerprint = self.files("--fs-copy", DATA, "/kit-stage/data", str(archive.stat().st_size),
-                                               self.previous, timeout=3 * LONG)
+            copy_started = time.monotonic()
+            try:
+                self.old_fingerprint = self.files("--fs-copy", DATA, "/kit-stage/data", str(archive.stat().st_size),
+                                                   self.previous, timeout=3 * LONG)
+            except RolloutError:
+                try:
+                    with (self.workspace / ".data.copy-phase").open("rb") as progress:
+                        stage = progress.read(96)
+                except OSError:
+                    stage = b""
+                match = re.fullmatch(
+                    rb"(capacity|source-fingerprint|archive-copy|copy-fingerprint|remove-stale-sockets|complete) ([0-9]{1,8})\n",
+                    stage)
+                if match:
+                    phase, offset = (field.decode("ascii") for field in match.groups())
+                    print(f"kit rollout: copy phase {phase} entered at +{offset}s; "
+                          f"failed at +{int(time.monotonic() - copy_started)}s", file=sys.stderr)
+                else:
+                    print("kit rollout: filesystem copy did not report a valid phase", file=sys.stderr)
+                raise
             self.candidate_inode = self.staged.stat().st_ino
             self.journal(cli_sha)
             self.files("--fs-kit", "/kit-stage/data", "/kit-stage/source.tar",
