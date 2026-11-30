@@ -24,11 +24,11 @@ REPO = "o/r"
 
 def load_devflow(root: Path):
     os.environ["DEVFLOW_ROOT"] = str(root)
-    # Isolate every role in an empty temp directory; no test reads site credentials or config.
+    # Use two empty temp credential directories; no test reads site credentials or config.
     config_file = root / "config.json"
     config = json.loads(config_file.read_text()) if config_file.exists() else {}
     gh = config.setdefault("gh", {})
-    for role in ("builder", "reviewer", "judgment"):
+    for role in ("builder", "reviewer"):
         path = root / "identities" / role
         path.mkdir(parents=True, exist_ok=True)
         gh.setdefault(role, str(path))
@@ -52,8 +52,9 @@ class Fake:
     def __init__(self, df):
         self.df = df
         self.native_run = df.run
+        self.logins = {"reviewer": "rev", "builder": "bob"}
         self.pr = {"number": 7, "url": f"https://github.com/{REPO}/pull/7", "title": "feat: x", "body": "Adds x.",
-                   "headRefOid": "a" * 40, "state": "OPEN", "mergeCommit": None}
+                   "headRefOid": "a" * 40, "state": "OPEN", "mergeCommit": None, "author": {"login": "bob"}}
         self.files = [{"filename": "app.py", "status": "modified", "patch": "-a\n+b"}]
         self.answers: dict[str, float] = {}
         self.decide_calls = 0
@@ -93,7 +94,7 @@ class Fake:
     def run(self, cmd, gh=None, check=True, cwd=None, input=None):
         out, rc = "", 0
         if cmd[:3] == ["gh", "api", "user"]:
-            out = {"reviewer": "rev", "builder": "bob", "judgment": "judge"}[gh]
+            out = self.logins[gh]
         elif cmd[:2] == ["gh", "api"] and cmd[2].startswith(f"repos/{REPO}/actions/workflows/ci.yml/runs?"):
             out = json.dumps({"workflow_runs": [
                 {"id": i, "run_number": i, "run_attempt": 1, "event": "pull_request", "path": ".github/workflows/ci.yml",
@@ -109,6 +110,7 @@ class Fake:
         elif cmd[:2] == [self.df.HERMES_PY, "-c"] and cmd[0] == os.environ.get("DEVFLOW_TEST_HERMES_PY"):
             return self.native_run(cmd, check=check, cwd=cwd, input=input)
         elif cmd[:3] == ["gh", "api", "-X"] and "/statuses/" in cmd[4]:
+            assert gh == "reviewer", f"judgment posted as {gh}, expected reviewer"
             self.statuses.append(next(x for x in cmd if x.startswith("state=")).split("=", 1)[1])
         elif cmd[:3] == ["gh", "pr", "merge"]:
             self.merges.append(cmd)
@@ -262,9 +264,43 @@ class Judge(JudgmentCase):
                 self.df.update_judgment(f"{REPO}#7", fingerprint="f" * 12, posted=[rec["head_sha"], "pending"])
             return post(cmd, **kw)
         self.df.run = newer_judged_during_post
-        self.df.publish(rec, "ok")
+        self.df.publish(rec, "ok", author="bob")
         self.assertEqual(self.f.statuses, ["success"])
         self.assertIsNone(self.record()["posted"])
+
+    def test_judgment_reposts_a_legacy_marker_as_reviewer_then_reuses_its_own(self) -> None:
+        rec = self.df.judgment("b", REPO, 7)
+        self.df.update_judgment(f"{REPO}#7", fp=rec["fingerprint"], posted=[rec["head_sha"], "success"])
+        self.df.gate("b", REPO, 7)
+        self.df.gate("b", REPO, 7)
+        self.assertEqual(self.f.statuses, ["success"])
+
+    def test_judgment_stops_without_a_distinct_reviewer_login(self) -> None:
+        for login in ("", "BOB"):
+            with self.subTest(login=login):
+                self.f.logins["reviewer"] = login
+                with self.assertRaisesRegex(ValueError, r"(gh\.reviewer|distinct authenticated GitHub accounts)"):
+                    self.df.cmd_check_pr(SimpleNamespace(board="b", pr=7))
+                self.assertEqual(self.f.statuses, [])
+
+    def test_judgment_stops_for_reviewer_authored_or_unattributed_pr(self) -> None:
+        for author in ({"login": "REV"}, {}):
+            with self.subTest(author=author):
+                self.f.pr["author"] = author
+                with self.assertRaisesRegex(ValueError, "distinct from the GitHub reviewer"):
+                    self.df.cmd_check_pr(SimpleNamespace(board="b", pr=7))
+                self.assertEqual(self.f.statuses, [])
+
+    def test_judgment_rejects_a_configured_third_role(self) -> None:
+        self.df.ROLES["gh"]["judgment"] = str(self.root / "old-judgment")
+        with self.assertRaisesRegex(ValueError, "configure exactly gh.builder and gh.reviewer"):
+            self.df.cmd_check_pr(SimpleNamespace(board="b", pr=7))
+        self.assertEqual(self.f.statuses, [])
+
+    def test_repo_add_rejects_reused_login_before_onboarding(self) -> None:
+        self.f.logins["reviewer"] = "BOB"
+        with self.assertRaisesRegex(ValueError, "two distinct authenticated GitHub accounts"):
+            self.df.cmd_repo_add(SimpleNamespace(repo=REPO, create=True, public=False))
 
 
 class ShipMerge(JudgmentCase):

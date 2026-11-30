@@ -12,7 +12,7 @@ metadata:
 # devflow-review｜獨立審查與 QA
 
 用 reviewer 專用 GitHub 帳號獨立把關；不代寫實作、不合併、不部署。
-只用租戶設定的 reviewer 身分（Kit PR 用 `KIT_REVIEWER_GH_DIR`）；送出 review 前核對登入不是作者。身分或隔離無法核實就停止，不換其他憑證。
+只用租戶設定的 reviewer 憑證目錄（Kit PR 的 `KIT_REVIEWER_GH_DIR` 也指向該帳號）。在執行 `gh` 的審查 shell 清除 `GH_TOKEN`、`GITHUB_TOKEN`、`GH_ENTERPRISE_TOKEN`、`GITHUB_ENTERPRISE_TOKEN` 並設定 `GH_HOST=github.com`；送出 review 前用 `gh api user --jq .login` 核對登入為 reviewer、不是作者。身分或隔離無法核實就停止，不換其他憑證。
 
 ## 先判別模式（不硬湊無關歷史卡）
 - **A｜Kanban EPIC PR**（卡片 body 有 `EPIC: t_xxxx`）：走 §1–§3。
@@ -41,13 +41,13 @@ metadata:
   4. 回歸與影響範圍（`pstack:blast-radius`）；測試是否測行為而非實作。
   5. 維護性：修根因、測行為、辨認重複與死碼。`quality.yml` 的 `metrics` 只是診斷，與必過的原生 lint `quality` job 不同；不因指標分數退件，值得處理的放 `followups`。
   6. 規則與教訓：確認 `expect = "fail"` 代表實際錯誤；刪／放寬規則、增加基準或豁免須有明確授權與理由，受保護變更仍需 operator exact-head 核准。`No-lesson:`／`No-proof:` 理由不成立、或修 bug 不標 `fix:` 以繞 gate，就具體退件。
-  7. 自動判斷：`devflow check pr <slug> <pr>`（在 Hermes 主機跑，PR 改不到；結果依 head + 標題 + 說明快取，並寫入 `devflow-judgment` 檢查）。`findings` 列出 PR 改到的保護／gate 檔案（含 `needs_human_approval` 標記）、違反卡片 `Allowed-Scope`/`Out-of-Scope` 或變更檔數上限的範圍違規，與 Decisions 標出的疑慮（`unlabeled_fix`、`weak_exemption`、`lesson_mismatch`、`replaces_standard`、`out_of_scope_diff`）。每一項在結論裡寫成立或不成立與理由；成立就退件。結束碼：
+  7. 自動判斷：`devflow check pr <slug> <pr>`（在受保護的 Hermes runtime 執行；結果依 head + 標題 + 說明快取，由 reviewer 帳號寫入 `devflow-judgment`，不是 GitHub review）。`findings` 列出 PR 改到的保護／gate 檔案（含 `needs_human_approval` 標記）、違反卡片 `Allowed-Scope`/`Out-of-Scope` 或變更檔數上限的範圍違規，與 Decisions 標出的疑慮（`unlabeled_fix`、`weak_exemption`、`lesson_mismatch`、`replaces_standard`、`out_of_scope_diff`）。每一項在結論裡寫成立或不成立與理由；成立就退件。結束碼：
      - `0`：沒有疑慮或 advisor 已回 `ok`，`devflow-judgment` 已是 success。
      - 對已判出的疑慮依 `wait` 處理。自己確認成立就退件；Decisions 無法使用或未答則回報未判定、停止核准，不交另一模型補判。
        - `dependency`：`kanban_link(parent_id="<輸出的 advisor>", child_id="<本卡>")`，再 `kanban_block(kind="dependency", reason="devflow check pr：等 advisor 判斷 PR #N")`。
        - `retry`：tick 還沒建 `[ADV]`。`kanban_heartbeat`，依 `roles.json` `policy.advisor_retry_seconds`/`advisor_max_retries`（預設每 30 秒、最多 6 次）重跑；仍是 `retry` 才 `kanban_block(kind="needs_input", reason=...)`。
      - `4`：`deterministic_fail` 或 advisor `revise` → 引用具體 `findings`／理由退件。
-     - `1`：PR 在判斷期間被修改 → 直接重跑。
+     - `1`：依錯誤處理。PR 在判斷期間被修改就重跑；帳號驗證失敗或 reviewer 是作者就停止，不換帳號放行。
   - 若輸出 `review_loop.tripped` 為 `true`（退件輪數已達 `max_review_rounds` 上限）：在退件理由標註「已達 review 往復熔斷上限，請 orchestrator／architect 先重檢根因或向使用者定錨」，不再做無止盡修修補補。
 - 不為風格偏好退件。
 

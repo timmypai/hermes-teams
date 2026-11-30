@@ -286,13 +286,13 @@ def load_roles(root: Path) -> dict[str, Any]:
     return roles
 
 
-def required_setting(config: dict[str, Any], section: str, key: str) -> str:
+def required_setting(config: dict[str, Any], section: str, key: str, *, allow_auto_model: bool = False) -> str:
     settings = config.get(section)
     value = settings.get(key) if isinstance(settings, dict) else None
     if not isinstance(value, str) or not value.strip():
         raise ValueError(f"site configuration requires {section}.{key}")
     value = value.strip()
-    if key in ("model", "provider") and value.casefold() == "auto":
+    if value.casefold() == "auto" and (key == "provider" or (key == "model" and not allow_auto_model)):
         raise ValueError(f"configure an explicit {section}.{key}, not auto")
     return value
 

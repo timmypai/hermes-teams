@@ -104,7 +104,7 @@ flowchart TD
 - 教訓 `.devflow/lessons/L-NNNN.toml`：事件、根因、分類、由什麼擋（`rule`／`test`／`journey`／`template`／`cli`／`skill-only`）；`check` 驗證 ref 指到的規則或檔案確實存在，`skill-only` 必須寫理由。
 - PR 的 lesson gate：`fix:`／`revert:` 說明須有 `Lesson:` 或有理由的 `No-lesson:`。同一根因再次出現須更新原教訓。新規則要能在 base 報錯；新回歸測試用 `DEVFLOW_TEST_ONLY` 與真實 JUnit 證明指定案例在 base 為斷言失敗、head 通過，不以 error、skip 或測試收集失敗代替。顯式 `No-proof:` 需獨立審查；不能宣稱被豁免的證明已執行。
 - `check pr` 比對 scope、變更檔數、保護檔與 hash，也依 PR 內容做語意判斷。保護檔的人類核准只採 `devflow approve` 的 repo／PR／exact-head 請求記錄；計畫風險同意只採 `devflow approve-plan` 綁定該 EPIC 計畫雜湊的記錄。worker、EPIC 文字、模型或 reviewer 都不能代替操作者。判斷結果綁 head、標題與說明，未判定不換模型。`ship merge` 合併前還要重新核對同一 head 成功 CI 與獨立 reviewer 最新有效核准。
-- `devflow-judgment` 必須用獨立身分。保護檔與計畫核准由 operator 親自在受保護 runtime 記錄，要求 `operator.uid` 為相符的非 root EUID；bot 不代跑。UID 比對、不同登入與不同目錄不是 OS 權限隔離：必須防止 worker 讀其他 token、改 config 或寫 operator state，並隔離不可信 PR 程式。未具備隔離不可作可信交付，不得退回共用 builder 身分。
+- `devflow-judgment` 由獨立於 builder 與 PR 作者的 reviewer 帳號送出，不替代 GitHub review 或人類核准。保護檔與計畫核准由 operator 親自在受保護 runtime 記錄，要求 `operator.uid` 為相符的非 root EUID；bot 不代跑。UID 比對、不同登入與不同目錄不是 OS 權限隔離：必須防止 worker 讀其他 token、改 config 或寫 operator state，並隔離不可信 PR 程式。未具備隔離不可作可信交付，不得退回共用 builder 身分。
 - **Kit CI**：`DEVFLOW_KIT_TEST_IMAGE` 是公開可信的 `image@sha256:<64 hex>`，含 Bash、git 與相容 Hermes SDK；`DEVFLOW_KIT_TEST_PYTHON` 是 SDK interpreter 的絕對路徑。CI 從 `devflow/tests/requirements-kit.txt` 驗證 pytest wheel 雜湊後，在無網路的建置步驟加到一次性測試映像，不推送映像或使用正式憑證。缺設定就失敗。這些本機契約與邏輯回歸只驗 kit，不是已派工、合併、部署或產品 AC 的證據。
 
 **信任邊界**：共享 self-hosted runner 的 repo 與 workflow 可能接觸同一使用者的 rootless Docker；workflow 條件不是主機隔離。先讀 repo 強制安全／准入政策，不因 EPIC 沒重述便略過。若標準通道不符合該 repo 政策，停止部署而非降級。平台授權、secret、runner 與環境保護由操作者配置，不在 PR 執行環境測試。
@@ -121,8 +121,8 @@ flowchart TD
 - 專案綁定：一個 Hermes 專案（根 profile）↔ 一個看板 ↔ 一個 repo。`devflow repo add` 呼叫 `repo bind`：找主路徑就是 clone 的專案沿用，沒有就新建，再寫看板 `board.json` 的 `project_id`（Kanban API、Mobile、語音讀這個）與專案的 `board_slug`。同 remote 的專案在別的路徑、專案已綁別的看板、多個候選、看板指向已封存專案時一律停止、不做變更，由人處理。`devflow repo doctor` 唯讀檢查綁定與部署就緒。
 
 ## 身分與權限
-- **租戶設定**：操作者提供不入版控的 `$DEVFLOW_ROOT/config.json`（或以 `DEVFLOW_CONFIG` 指向絕對路徑）。配置七個 `profiles.<role>.model/provider`、`advisor.model/provider`、`decisions.model/url`、`host.ssh`；provider 有需要才設定 `profiles.<role>.plugins`、`api_mode`、`base_url`。沒有通用模型預設，配額或 provider 不可用不換模型重派。
-- **GitHub**：`gh.builder`、`gh.reviewer`、`gh.judgment` 是三個不同已登入身分的絕對 `GH_CONFIG_DIR`；可用 `DEVFLOW_JUDGMENT_GH_DIR` 明訂 judgment 位置。部署憑證不提供給一般 worker。語意判斷用 `DEVFLOW_DECISIONS_API_KEY`，不跨 profile 探索金鑰或在 repo 留值。
+- **租戶設定**：操作者提供不入版控的 `$DEVFLOW_ROOT/config.json`（或以 `DEVFLOW_CONFIG` 指向絕對路徑）。七個 `profiles.<role>.provider` 仍須明設；`model: auto` 代表保留該 Hermes profile 已存的有效主模型，沒有就拒絕安裝，不把 `auto` 寫成模型名稱。每個 `model` 也可明設具體值。`advisor.model/provider`、`decisions.model/url`、`host.ssh` 另行設定；provider 需要時才設 `plugins`、`api_mode`、`base_url`。配額或 provider 不可用不換模型重派。
+- **GitHub**：只設定 `gh.builder`、`gh.reviewer`。兩個欄位都是 GitHub.com 已登入帳號的絕對 `GH_CONFIG_DIR`；目錄不得相同或互相包含，登入也必須不同。reviewer 憑證需要 GitHub review 與 commit status 寫入權限。升級時移除舊的 `gh.judgment` 欄位；devflow 不用環境變數改選帳號。部署憑證不提供給一般 worker。語意判斷用 `DEVFLOW_DECISIONS_API_KEY`，不跨 profile 探索金鑰或在 repo 留值。
 - **Codex**：開發者 profile 的模型與 app-server 模型須相符。`bin/codex-developer` 使用指定的 `DEVFLOW_CODEX_BIN` 或 PATH 中的 `codex`；該租戶的 skills、模型、登入皆在 `$DEVFLOW_HERMES_DATA/profiles/developer/codex`，不借用其他帳號的 home。沙箱執行許可不授予合併或部署權。
 
 ## Hermes 原生限制與對應（不改 Hermes 程式）

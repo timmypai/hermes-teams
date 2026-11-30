@@ -1,5 +1,4 @@
-"""Trust boundary helpers: dedicated judgment credential selection, unified protected-file rules,
-base-vs-head harness hash lock, and exact-head human approval records."""
+"""GitHub account verification, protected-file rules, harness hash locks, and exact-head approval."""
 from __future__ import annotations
 
 import hashlib
@@ -7,6 +6,7 @@ import json
 import os
 import re
 import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -63,28 +63,42 @@ def sha256_text(text: str | bytes) -> str:
     return hashlib.sha256(data).hexdigest()[:16]
 
 
-def gh_dir(roles: dict[str, Any], role: str) -> str:
-    """Resolve a configured credential directory; roles must not share or nest directories."""
-    directories = dict(roles["gh"])
-    if override := os.environ.get("DEVFLOW_JUDGMENT_GH_DIR"):
-        directories["judgment"] = override
-    if role not in ("builder", "reviewer", "judgment"):
-        raise ValueError(f"unknown GitHub role: {role}")
+_GH_ROLES = ("builder", "reviewer")
+
+
+def _gh_paths(roles: dict[str, Any]) -> dict[str, Path]:
+    directories = roles.get("gh")
+    if not isinstance(directories, dict) or directories.keys() != set(_GH_ROLES):
+        raise ValueError("configure exactly gh.builder and gh.reviewer; remove any other GitHub roles")
     paths = {}
-    for name in ("builder", "reviewer", "judgment"):
-        raw = directories.get(name)
-        if not raw and role != "judgment" and name != role:
-            continue
+    for name in _GH_ROLES:
+        raw = directories[name]
         if not isinstance(raw, str) or not Path(raw).is_absolute():
             raise ValueError(f"configure gh.{name} with a dedicated absolute credential directory")
         path = Path(raw).resolve()
-        if name == role and not path.is_dir():
+        if not path.is_dir():
             raise ValueError(f"gh.{name} directory does not exist: {path}")
-        for other, existing in paths.items():
-            if path.is_relative_to(existing) or existing.is_relative_to(path):
-                raise ValueError(f"gh.{name} and gh.{other} need separate credential directories")
         paths[name] = path
-    return str(paths[role])
+    builder, reviewer = paths["builder"], paths["reviewer"]
+    if builder.is_relative_to(reviewer) or reviewer.is_relative_to(builder):
+        raise ValueError("gh.builder and gh.reviewer need separate credential directories")
+    return paths
+
+
+def gh_dir(roles: dict[str, Any], role: str) -> str:
+    """Select only the named account, after checking both configured directories."""
+    if role not in _GH_ROLES:
+        raise ValueError(f"unknown GitHub role: {role}")
+    return str(_gh_paths(roles)[role])
+
+
+def gh_logins(roles: dict[str, Any], login_for_role: Callable[[str], str]) -> dict[str, str]:
+    """Read back both authenticated GitHub logins and require different accounts."""
+    _gh_paths(roles)
+    logins = {role: login_for_role(role).strip() for role in _GH_ROLES}
+    if not all(logins.values()) or logins["builder"].casefold() == logins["reviewer"].casefold():
+        raise ValueError("builder and reviewer require two distinct authenticated GitHub accounts")
+    return logins
 
 
 def gh_env(roles: dict[str, Any], role: str) -> dict[str, str]:
@@ -93,13 +107,9 @@ def gh_env(roles: dict[str, Any], role: str) -> dict[str, str]:
     for key in ("GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN"):
         env.pop(key, None)
     env["GH_CONFIG_DIR"] = gh_dir(roles, role)
+    env["GH_HOST"] = "github.com"
     env["GH_PROMPT_DISABLED"] = "1"
     return env
-
-
-def judgment_gh_role(roles: dict[str, Any]) -> tuple[str, str, bool]:
-    """Report the isolated directory selection, not authentication or GitHub permissions."""
-    return "judgment", gh_dir(roles, "judgment"), True
 
 
 def is_protected_file(filename: str, extra_patterns: list[str] | None = None) -> bool:

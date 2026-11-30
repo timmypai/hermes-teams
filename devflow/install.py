@@ -227,7 +227,10 @@ def gh_login(role: str) -> str:
 
 def _profile_settings(role: str) -> dict:
     profiles = ROLES["profiles"]
-    result = {key: policy.required_setting(profiles, role, key) for key in ("model", "provider")}
+    result = {
+        "model": policy.required_setting(profiles, role, "model", allow_auto_model=True),
+        "provider": policy.required_setting(profiles, role, "provider"),
+    }
     spec = profiles[role]
     unsupported = spec.keys() - {"model", "provider", "plugins", "base_url", "api_mode"}
     if unsupported:
@@ -241,6 +244,20 @@ def _profile_settings(role: str) -> dict:
     ):
         raise ValueError(f"profiles.{role}.plugins must be an array of plugin names")
     result["plugins"] = plugins
+    if result["model"].casefold() == "auto":
+        # Hermes uses provider:auto for credential discovery, not as a main-model setting.
+        # Retain the model selected in Hermes rather than relying on surface-specific defaults.
+        cfg = raw_config(home_of(role))
+        saved = cfg.get("model") if isinstance(cfg, dict) else None
+        if isinstance(saved, dict):
+            saved = saved.get("default") or saved.get("model")
+        if not isinstance(saved, str) or not saved.strip() or saved.strip().casefold() == "auto":
+            command = "hermes model" if role == "default" else f"hermes -p {role} model"
+            raise ValueError(
+                f"profiles.{role}.model=auto requires a saved Hermes model; "
+                f"run `{command}` or set an explicit profiles.{role}.model"
+            )
+        result["model"] = saved.strip()
     return result
 
 
@@ -407,12 +424,7 @@ def main() -> None:
         for plugin in ["pstack", *profiles[role]["plugins"]]:
             if not (DATA / "plugins" / plugin).is_dir():
                 sys.exit(f"profiles.{role} requires an installed plugin: {plugin}")
-    gh_roles = ("builder", "reviewer", "judgment")
-    for role in gh_roles:
-        trust.gh_dir(ROLES, role)
-    logins = {role: gh_login(role) for role in gh_roles}
-    if not all(logins.values()) or len({login.casefold() for login in logins.values()}) != len(logins):
-        sys.exit("builder, reviewer and judgment require three distinct authenticated GitHub accounts")
+    logins = trust.gh_logins(ROLES, gh_login)
     BACKUP.mkdir(parents=True, exist_ok=True)
     for d in ("state", "runner/requests", "runner/status"):
         (ROOT / d).mkdir(parents=True, exist_ok=True)

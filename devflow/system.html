@@ -381,7 +381,7 @@ EPIC completion metadata
       <ul>
         <li>建立 repo／board、接入契約與 runner；新專案先有可啟動骨架，既有 repo 先比對 <code>devflow contract</code> 列出的差異。</li>
         <li>設定 repo 的原生 lint、產生 JUnit 的測試命令與真實 Given/When/Then 情境。在 CI 隔離環境驗收，不對正式服務跑 AC。</li>
-        <li>確認 required checks、completion contract 與三個獨立身分。不部署設 <code>DEVFLOW_DEPLOY=false</code>；部署或正式操作均需租戶指定的受保護環境與本次獨立核准。</li>
+        <li>確認 required checks、completion contract 與兩個獨立 GitHub 帳號：builder 與 reviewer；判斷由 reviewer 寫回。帳號分離不等於主機權限隔離。不部署設 <code>DEVFLOW_DEPLOY=false</code>；部署與正式操作仍需本次環境核准。</li>
         <li>從該 SHA 的 CI 與讀回核對實際結果；本頁不執行接入、審查、合併或部署命令。</li>
       </ul>
     </details>
