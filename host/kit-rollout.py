@@ -112,15 +112,20 @@ def file_sha256(stream):
     return digest.hexdigest()
 
 
-def fingerprint(root):
+def fingerprint(root, *, scope=None):
     """Digest content, type, ownership, mode, mtime, xattrs and internal hardlink topology."""
     digest = hashlib.sha256()
     links = {}
     for path, item in tree_entries(root):
         relative = str(path.relative_to(root))
+        if scope is not None and scope("allow", relative):
+            continue
         attrs = [(key, os.getxattr(path, key, follow_symlinks=False).hex())
                  for key in sorted(os.listxattr(path, follow_symlinks=False))]
-        details = [relative, item.st_mode, item.st_uid, item.st_gid, item.st_mtime_ns, attrs]
+        mtime = item.st_mtime_ns
+        if scope is not None and stat.S_ISDIR(item.st_mode) and scope("parent", relative):
+            mtime = None  # directory entries may change, not permissions, ownership, or xattrs
+        details = [relative, item.st_mode, item.st_uid, item.st_gid, mtime, attrs]
         if not stat.S_ISDIR(item.st_mode):
             first, seen, count = links.get(item.st_ino, (relative, 0, item.st_nlink))
             if item.st_nlink > 1:
@@ -128,6 +133,11 @@ def fingerprint(root):
             details.extend((first, item.st_nlink))
             if stat.S_ISLNK(item.st_mode):
                 details.append(os.readlink(path))
+            elif scope is not None and scope("env", relative):
+                lines = path.read_text().splitlines()
+                details[4] = None
+                details[1] = stat.S_IFREG | 0o600  # installer normalizes permission on .env
+                details.append([line for line in lines if not scope("key", line.partition("=")[0].strip())])
             elif stat.S_ISREG(item.st_mode) and first == relative:
                 with path.open("rb") as stream:
                     details.append(file_sha256(stream))
@@ -135,6 +145,60 @@ def fingerprint(root):
         digest.update(b"\n")
     require(all(seen == count for _, seen, count in links.values()), "data tree has an external hardlink")
     return digest.hexdigest()
+
+
+def install_scope(root, stamp, config="devflow/config.json"):
+    """Return a closed set of installer-managed paths and dotenv keys."""
+    policy = json.loads((root / KIT / "roles.json").read_text())
+    roles = set(policy["roles"]) - {"default"}
+    require(all(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]*", role) for role in roles),
+            "invalid installer profile name")
+    role_files = {"SOUL.md", "config.yaml", "profile.yaml", "shell-hooks-allowlist.json", "cron/jobs.json",
+                  ".skills_prompt_snapshot.json"}
+    homes = {".", *(f"profiles/{role}" for role in roles)}
+    site_path = real_path(root, config, stat.S_ISREG, optional=True)
+    site = json.loads(site_path.read_text()) if site_path is not None else {}
+    obsolete = policy["obsolete_skills"]
+    keys = {"GH_CONFIG_DIR", "GIT_CONFIG_GLOBAL", "DEVFLOW_ROOT", "DEVFLOW_HERMES_DATA", "DEVFLOW_CONFIG",
+            "DEVFLOW_HERMES_PY", "DEVFLOW_HERMES_BIN", "GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL",
+            "GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL", "DEVFLOW_CODEX_BIN", "DEVFLOW_CODEX_HOME"}
+    keys.update(policy["common_env"])
+    keys.update(policy["worker_env"])
+    exact = {str(PurePosixPath(home) / file) for home in homes for file in role_files}
+    envs = {str(PurePosixPath(home) / ".env") for home in homes}
+    exact.update((".local/bin/devflow", "profiles/developer/codex/AGENTS.md"))
+    exact.update(name for name in ("devflow/state", "devflow/runner", "devflow/runner/requests",
+                                   "devflow/runner/status") if not (root / name).exists())
+    prefixes = {"devflow/roles", "devflow/vendor/mattpocock-skills"}
+    for home in homes:
+        role = home.rsplit("/", 1)[-1] if home != "." else "default"
+        exact.update(str(PurePosixPath(home) / "plugins" / name)
+                     for name in ("pstack", *site.get("profiles", {}).get(role, {}).get("plugins", []))
+                     if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]*", name))
+        for pattern in obsolete["root" if home == "." else "profiles"]:
+            entries = (root / home / "skills").rglob(pattern) if home == "." else (root / home / "skills").glob(pattern)
+            for entry in entries:
+                if home == "." and not (entry / "SKILL.md").exists():
+                    continue
+                prefixes.add(str(entry.relative_to(root)))
+    codex = PurePosixPath("profiles/developer/codex/skills")
+    for pattern in obsolete["codex"]:
+        prefixes.update(str(entry.relative_to(root)) for entry in (root / codex).glob(pattern))
+    for name in policy["roles"]["developer"]["codex_skills"]:
+        prefixes.add(str(codex / name))
+    prefixes.add(f"devflow-backup/{stamp}")
+    require(not (root / "devflow-backup" / stamp).exists(), "installer backup slot already exists")
+    parents = {str(parent) for path in exact | prefixes | envs for parent in PurePosixPath(path).parents}
+    exact.update(parent for parent in parents if not (root / parent).exists())
+    return {kind: sorted(values) for kind, values in (
+        ("key", keys), ("env", envs), ("parent", parents), ("allow", exact), ("prefix", prefixes))}
+
+
+def scope_fingerprint(root, policy):
+    def select(kind, name):
+        return name in policy[kind] or (kind == "allow" and any(
+            name == prefix or name.startswith(prefix + "/") for prefix in policy["prefix"]))
+    return fingerprint(root, scope=select)
 
 
 def check_space(source, destination_parent, source_bytes):
@@ -400,6 +464,17 @@ def child_operation(args):
         return copy_data(Path(source), Path(stage), int(size))
     if mode == "--fs-fingerprint":
         return fingerprint(Path(args[0]))
+    if mode == "--fs-scope-plan":
+        root, stamp, config = args
+        root = Path(root)
+        scope = install_scope(root, stamp, config)
+        return {"policy": scope, "digest": scope_fingerprint(root, scope)}
+    if mode == "--fs-scope-verify":
+        root, record = args
+        baseline = json.loads(Path(record).read_text())
+        require(scope_fingerprint(Path(root), baseline["policy"]) == baseline["digest"],
+                "installer changed data outside its approved write scope")
+        return None
     if mode == "--fs-kit":
         data, archive, config, uid, gid, source = args
         require(SHA.fullmatch(source), "invalid kit source receipt")
@@ -440,6 +515,7 @@ class Rollout:
         self.old_inode = None
         self.old_fingerprint = None
         self.candidate_inode = None
+        self.start_attempted = False
         self.workspace = None
         self.script = Path(__file__).read_bytes()
         self.armed = False
@@ -609,7 +685,7 @@ class Rollout:
                   "image_id": self.image_id, "live": str(self.data), "retained": str(self.staged),
                   "original_inode": self.old_inode, "original_data_sha256": self.old_fingerprint,
                   "original_cli_sha256": self.previous, "candidate_inode": self.candidate_inode,
-                  "candidate_cli_sha256": candidate}
+                  "candidate_cli_sha256": candidate, "start_attempted": self.start_attempted}
         # Atomic replace rather than truncation; either complete record is useful after an interruption.
         with tempfile.NamedTemporaryFile(mode="w", prefix=".rollout-journal-", dir=self.workspace, delete=False) as temp:
             try:
@@ -670,13 +746,20 @@ class Rollout:
             self.files("--fs-kit", "/kit-stage/data", "/kit-stage/source.tar",
                        str(self.settings.config_in_kit or ""), str(self.uid), str(self.gid), self.source,
                        mounts=stage_mount, timeout=LONG)
+            stamp = time.strftime("%Y%m%dT%H%M%S", time.gmtime())
+            scope = self.files("--fs-scope-plan", "/kit-stage/data", stamp, self.settings.config.relative_to(DATA),
+                               mounts=stage_mount, timeout=LONG)
+            (self.workspace / "install-scope.json").write_text(json.dumps(scope), encoding="utf-8")
             env = ["-i", f"PATH={self.path}", f"HOME={self.home}", f"HERMES_HOME={DATA}",
                    f"DEVFLOW_HERMES_DATA={DATA}", f"DEVFLOW_ROOT={DATA / KIT}", "DBUS_SESSION_BUS_ADDRESS=disabled:",
-                   "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null", "GIT_TERMINAL_PROMPT=0"]
+                   "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null", "GIT_TERMINAL_PROMPT=0",
+                   "PYTHONDONTWRITEBYTECODE=1", f"DEVFLOW_INSTALL_STAMP={stamp}"]
             if self.settings.explicit_config:
                 env.append(f"DEVFLOW_CONFIG={self.settings.config}")
             self.sidecar("run real SDK installer", *env, self.settings.python, DATA / KIT / "install.py",
                          mounts=((self.staged, DATA, False),), installer=True, timeout=LONG)
+            self.files("--fs-scope-verify", "/kit-stage/data", "/kit-stage/install-scope.json",
+                       mounts=stage_mount, timeout=LONG)
         finally:
             network = self.docker("verify isolated installer bridge", "network", "ls", "--quiet",
                                   "--filter", f"name=^{self.network}$").strip()
@@ -698,6 +781,10 @@ class Rollout:
         sync_dir(self.workspace)
         require(self.data.stat().st_ino == self.candidate_inode and self.staged.stat().st_ino == self.old_inode,
                 "atomic exchange did not retain the original tree")
+        # Docker start can succeed even if its API call errors or times out.
+        # Once attempted, this tree is authoritative for any new writes.
+        self.start_attempted = True
+        self.journal(cli_sha)
         self.docker("start selected controller", "start", self.controller_id, timeout=60)
         self.wait_health()
         self.readback(self.candidate_inode, cli_sha, source=self.source)
@@ -712,6 +799,7 @@ class Rollout:
         if not self.maintenance_started:
             self.finish_journal()
             return
+        require(not self.start_attempted, "startup attempted; retain current data and reconcile without snapshot rollback")
         inode = self.data.lstat().st_ino
         if self.candidate_inode and inode == self.candidate_inode:
             require(self.staged.lstat().st_ino == self.old_inode, "original data is not at the recorded recovery path")
@@ -755,7 +843,7 @@ class Rollout:
             except BlockingIOError:
                 raise RolloutError("a host rollout is already in progress") from None
             require(not self.pending.exists() and not self.pending.is_symlink(),
-                    "unresolved rollout journal: reconcile original data before another deployment")
+                    "unresolved rollout journal: reconcile current and retained data before another deployment")
             try:
                 receipt = self.perform()
             except BaseException:

@@ -51,7 +51,9 @@ ROLES = policy.load_roles(ROOT)
 VENDOR = ROOT / "vendor" / "mattpocock-skills"
 MP_REPO = policy.required_setting(ROLES, "mattpocock_skills", "repo")
 MP_SHA = policy.required_setting(ROLES, "mattpocock_skills", "sha")
-STAMP = time.strftime("%Y%m%dT%H%M%S")
+STAMP = os.environ.get("DEVFLOW_INSTALL_STAMP", time.strftime("%Y%m%dT%H%M%S"))
+if not re.fullmatch(r"[0-9]{8}T[0-9]{6}", STAMP):
+    sys.exit("invalid DevFlow installer backup timestamp")
 BACKUP = DATA / "devflow-backup" / STAMP
 HERMES = _executable("DEVFLOW_HERMES_BIN", "hermes")
 CODEX = _executable("DEVFLOW_CODEX_BIN", "codex")
@@ -133,14 +135,17 @@ def retire_obsolete_skills() -> None:
         skill = skill_md.parent
         if skill.exists() and any(fnmatch.fnmatch(skill.name, pat) for pat in patterns):
             retire(skill)
-    for prof in sorted((DATA / "profiles").iterdir()):
+    homes = [home_of(role) for role in sorted(ROLES["roles"])]
+    for prof in homes:
+        if prof == DATA:
+            continue
         sk = prof / "skills"
         if not sk.is_dir():
             continue
         for child in sorted(sk.iterdir()):
             if any(fnmatch.fnmatch(child.name, pat) for pat in ROLES["obsolete_skills"]["profiles"]):
                 retire(child)
-    for snap in [DATA / ".skills_prompt_snapshot.json", *DATA.glob("profiles/*/.skills_prompt_snapshot.json")]:
+    for snap in (home / ".skills_prompt_snapshot.json" for home in homes):
         if snap.exists():
             snap.unlink()
 

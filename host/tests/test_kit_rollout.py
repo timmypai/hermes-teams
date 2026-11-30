@@ -2,12 +2,14 @@ import hashlib
 import importlib.util
 import io
 import os
+import json
 from pathlib import Path
 import socket
 import subprocess
 import sys
 import tarfile
 import tempfile
+from types import SimpleNamespace
 import unittest
 
 
@@ -20,6 +22,51 @@ SPEC.loader.exec_module(rollout)
 
 
 class RolloutFilesystemTests(unittest.TestCase):
+    def test_install_checks_reject_unrelated_files_and_credential_changes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            parent = Path(directory)
+            data = parent / "data"
+            kit = data / "devflow"
+            kit.mkdir(parents=True)
+            roles = Path(__file__).resolve().parents[2] / "devflow" / "roles.json"
+            (kit / "roles.json").write_bytes(roles.read_bytes())
+            env = data / ".env"
+            env.write_text("API_TOKEN=unchanged\nDEVFLOW_ROOT=old\n")
+            record = parent / "scope.json"
+            baseline = rollout.child_operation(["--fs-scope-plan", data, "20260101T000000", "devflow/config.json"])
+            record.write_text(json.dumps(baseline))
+            env.write_text("API_TOKEN=unchanged\nDEVFLOW_ROOT=new\n")
+            verify = ["--fs-scope-verify", data, record]
+            rollout.child_operation(verify)
+            unrelated = data / "sessions.json"
+            unrelated.write_text("unauthorized addition\n")
+            with self.assertRaisesRegex(rollout.RolloutError, "outside its approved write scope"):
+                rollout.child_operation(verify)
+            unrelated.unlink()
+            env.write_text("API_TOKEN=replaced\nDEVFLOW_ROOT=new\n")
+            with self.assertRaisesRegex(rollout.RolloutError, "outside its approved write scope"):
+                rollout.child_operation(verify)
+
+    def test_candidate_writes_survive_failed_startup_verification(self):
+        with tempfile.TemporaryDirectory() as directory:
+            parent = Path(directory)
+            live, saved = parent / "live", parent / "saved"
+            live.mkdir()
+            saved.mkdir()
+            (live / "state").write_text("before deployment")
+            (saved / "state").write_text("staged")
+            deployment = rollout.Rollout(SimpleNamespace(data=live), "a" * 40, "b" * 64)
+            deployment.old_inode = live.stat().st_ino
+            deployment.candidate_inode = saved.stat().st_ino
+            deployment.staged = saved
+            deployment.armed = deployment.maintenance_started = deployment.start_attempted = True
+            rollout.atomic_exchange(live, saved)
+            (live / "state").write_text("accepted after startup")
+            with self.assertRaisesRegex(rollout.RolloutError, "retain current data"):
+                deployment.recover()
+            self.assertEqual((live / "state").read_text(), "accepted after startup")
+            self.assertEqual((saved / "state").read_text(), "before deployment")
+
     def test_verified_copy_can_be_swapped_and_restored_without_touching_original(self):
         with tempfile.TemporaryDirectory() as directory:
             parent = Path(directory)
