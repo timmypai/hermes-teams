@@ -22,6 +22,8 @@ import jwt
 
 
 API = "https://api.github.com"
+# This version always returns the dispatch run ID in HTTP 200; the old
+# return_run_details request parameter was removed in this version.
 API_VERSION = "2026-03-10"
 SOURCE_GATE = Path(__file__).resolve().with_name("kit-deploy-source.py")
 MAX_RESPONSE = 16 * 1024 * 1024
@@ -362,7 +364,9 @@ def poll(github, config, token, db, row):
         require(positive_id(runner["id"]) and runner["name"] == label, "unexpected JIT runner identity")
         transition(db, sha, "starting", "starting", runner_id=runner["id"])
         jit = response["encoded_jit_config"]
-        require(matches(r"[A-Za-z0-9+/_=-]{1,65536}", jit) and runner["runner_group_id"] == config["runner_group_id"]
+        # GitHub requires the group in the create request but makes it optional in the runner response.
+        group_matches = "runner_group_id" not in runner or runner["runner_group_id"] == config["runner_group_id"]
+        require(matches(r"[A-Za-z0-9+/_=-]{1,65536}", jit) and group_matches
                 and [item["name"] for item in runner["labels"]] == [label], "unexpected JIT runner configuration")
         command(config["start_runner"] + [str(run_id)], jit=(jit + "\n").encode("ascii"), timeout=120)
     except (Denied, KeyError, TypeError) as exc:
