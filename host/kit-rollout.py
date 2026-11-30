@@ -45,6 +45,12 @@ class RolloutError(Exception):
     pass
 
 
+class CommandFailure(RolloutError):
+    def __init__(self, message, result):
+        super().__init__(message)
+        self.result = result
+
+
 def require(value, message):
     if not value:
         raise RolloutError(message)
@@ -62,9 +68,12 @@ def command(step, args, *, timeout=30, env=None, input_bytes=None, capture=True)
         result = subprocess.run(args, input=input_bytes, stdin=subprocess.DEVNULL if input_bytes is None else None,
                                 stdout=subprocess.PIPE if capture else subprocess.DEVNULL,
                                 stderr=subprocess.DEVNULL, timeout=timeout, env=env)
-    except (OSError, subprocess.TimeoutExpired) as error:
-        raise RolloutError(f"{step} could not finish") from error
-    require(result.returncode == 0, f"{step} failed")
+    except subprocess.TimeoutExpired as error:
+        raise CommandFailure(f"{step} could not finish", "timeout") from error
+    except OSError as error:
+        raise CommandFailure(f"{step} could not finish", "spawn-error") from error
+    if result.returncode:
+        raise CommandFailure(f"{step} failed", f"exit-code={result.returncode}")
     return result.stdout
 
 
@@ -213,6 +222,25 @@ def check_space(source, destination_parent, source_bytes):
             "insufficient free blocks or inodes for the staged copy and backups")
 
 
+def copy_archive(args, progress, offset, timeout):
+    try:
+        command("archive-preserving filesystem copy", args, timeout=timeout)
+    except CommandFailure as error:
+        progress.write_text(f"archive-copy {offset} {error.result}\n", encoding="ascii")
+        raise
+
+
+def copy_failure_summary(stage, elapsed):
+    match = re.fullmatch(
+        rb"(capacity|source-fingerprint|archive-copy|copy-fingerprint|remove-stale-sockets|complete)"
+        rb" ([0-9]{1,8})(?: (timeout|spawn-error|exit-code=-?[0-9]{1,8}))?\n", stage)
+    if not match or (match[3] and match[1] != b"archive-copy"):
+        return "filesystem copy did not report a valid phase"
+    phase, offset, result = (field.decode("ascii") if field else "" for field in match.groups())
+    detail = f" ({result})" if result else ""
+    return f"copy phase {phase} entered at +{offset}s; failed at +{elapsed}s{detail}"
+
+
 def copy_data(source, destination, source_bytes):
     started = time.monotonic()
     progress = destination.with_name(f".{destination.name}.copy-phase")
@@ -224,9 +252,10 @@ def copy_data(source, destination, source_bytes):
     check_space(source, destination.parent, source_bytes)
     enter("source-fingerprint")
     before = fingerprint(source)
-    enter("archive-copy")
-    command("archive-preserving filesystem copy", [CP, "-a", "--one-file-system", "--reflink=never",
-            "--sparse=always", "--", source, destination], timeout=LONG)
+    offset = int(time.monotonic() - started)
+    progress.write_text(f"archive-copy {offset}\n", encoding="ascii")
+    copy_archive([CP, "-a", "--one-file-system", "--reflink=never", "--sparse=always",
+                  "--", source, destination], progress, offset, LONG)
     enter("copy-fingerprint")
     require(fingerprint(destination) == before, "staged data does not match stopped controller data")
     enter("remove-stale-sockets")
@@ -771,15 +800,8 @@ class Rollout:
                         stage = progress.read(96)
                 except OSError:
                     stage = b""
-                match = re.fullmatch(
-                    rb"(capacity|source-fingerprint|archive-copy|copy-fingerprint|remove-stale-sockets|complete) ([0-9]{1,8})\n",
-                    stage)
-                if match:
-                    phase, offset = (field.decode("ascii") for field in match.groups())
-                    print(f"kit rollout: copy phase {phase} entered at +{offset}s; "
-                          f"failed at +{int(time.monotonic() - copy_started)}s", file=sys.stderr)
-                else:
-                    print("kit rollout: filesystem copy did not report a valid phase", file=sys.stderr)
+                print("kit rollout: " + copy_failure_summary(stage, int(time.monotonic() - copy_started)),
+                      file=sys.stderr)
                 raise
             self.candidate_inode = self.staged.stat().st_ino
             self.journal(cli_sha)

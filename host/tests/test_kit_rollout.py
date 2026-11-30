@@ -22,6 +22,22 @@ SPEC.loader.exec_module(rollout)
 
 
 class RolloutFilesystemTests(unittest.TestCase):
+    def test_copy_diagnostic_distinguishes_timeout_and_exit_without_tool_output(self):
+        commands = (
+            ("import time; time.sleep(5)", 0.1, "timeout"),
+            ("import sys; sys.stderr.write('private path'); sys.exit(7)", 2, "exit-code=7"),
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            progress = Path(directory) / "copy-phase"
+            for command, timeout, outcome in commands:
+                with self.subTest(outcome=outcome):
+                    with self.assertRaises(rollout.RolloutError):
+                        rollout.copy_archive([sys.executable, "-c", command], progress, 2, timeout)
+                    stage = progress.read_bytes()
+                    self.assertEqual(stage, f"archive-copy 2 {outcome}\n".encode())
+                    self.assertEqual(rollout.copy_failure_summary(stage, 3),
+                                     f"copy phase archive-copy entered at +2s; failed at +3s ({outcome})")
+
     def test_install_checks_reject_unrelated_files_and_credential_changes(self):
         with tempfile.TemporaryDirectory() as directory:
             parent = Path(directory)
