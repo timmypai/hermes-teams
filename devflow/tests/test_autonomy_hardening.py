@@ -355,7 +355,8 @@ class DoctorDeployPolicyErrorTests(unittest.TestCase):
         self.assertEqual(cm.exception.code, 1)
         rep = json.loads(buf.getvalue().strip().splitlines()[-1])
         self.assertTrue(rep["standard_delivery"]["ok"])
-        self.assertTrue(rep["judgment_token_isolated"])
+        self.assertEqual(rep["judgment_github_role"], "reviewer")
+        self.assertTrue(rep["github_accounts_verified"])
         self.assertEqual(rep["agents_md_warnings"][0]["severity"], "error")
 
 

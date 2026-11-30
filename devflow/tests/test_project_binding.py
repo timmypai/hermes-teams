@@ -5,6 +5,7 @@ Hermes write helpers are replaced by fakes that perform the same writes, so ever
 """
 from __future__ import annotations
 
+import io
 import json
 import os
 import shutil
@@ -12,8 +13,9 @@ import sqlite3
 import subprocess
 import tempfile
 import unittest
-from contextlib import closing
+from contextlib import closing, redirect_stderr, redirect_stdout
 from pathlib import Path
+from types import SimpleNamespace
 
 from test_judgment import KIT, load_devflow
 
@@ -123,6 +125,25 @@ class Binding(unittest.TestCase):
         self.project("p_b", board=SLUG)
         self.assertIsNone(self.stops())
 
+    def test_doctor_refuses_nondisjoint_github_directories(self):
+        gh = self.df.ROLES["gh"]
+        builder = Path(gh["builder"])
+        nested = builder / "nested"
+        nested.mkdir()
+        alias = builder.with_name("alias")
+        alias.symlink_to(builder, target_is_directory=True)
+        for path in (builder, nested, alias):
+            stdout, stderr = io.StringIO(), io.StringIO()
+            with self.subTest(path=path), redirect_stdout(stdout), redirect_stderr(stderr), self.assertRaises(SystemExit) as err:
+                gh["reviewer"] = str(path)
+                self.df.cmd_repo_doctor(SimpleNamespace(slug=SLUG))
+            self.assertEqual(err.exception.code, 1)
+            self.assertIn("need separate credential directories", stderr.getvalue())
+            report = json.loads(stdout.getvalue())
+            self.assertFalse(report["github_accounts_verified"])
+            self.assertFalse(report["deploy_ready"])
+        self.assertEqual([], self.writes)
+
     def test_board_pointing_at_archived_project_stops(self):
         self.project("p_gone", board=SLUG, primary=str(self.clone), folders=[self.clone], archived=1)
         self.fake_set(SLUG, "p_gone")
@@ -132,8 +153,8 @@ class Binding(unittest.TestCase):
     def test_doctor_reports_without_writing(self):
         # Binding is local. With no configured identity the *overall* doctor must still refuse,
         # without contacting GitHub or turning a bound project into a claim of readiness.
-        judgment_dir = self.df.ROLES["gh"]["judgment"]
-        self.df.ROLES["gh"]["judgment"] = ""
+        reviewer_dir = self.df.ROLES["gh"]["reviewer"]
+        self.df.ROLES["gh"]["reviewer"] = ""
         with self.assertRaises(SystemExit) as exit_:
             self.df.cmd_repo_doctor(type("A", (), {"slug": SLUG})())
         self.assertEqual(1, exit_.exception.code)
@@ -146,8 +167,8 @@ class Binding(unittest.TestCase):
         project, actions, problems = self.df.binding_plan(SLUG)
         self.assertEqual((project["id"], actions, problems), ("p_new", [], []))
         # The positive doctor regression uses role identities, not a site login.
-        self.df.ROLES["gh"]["judgment"] = judgment_dir
-        self.df.gh_login = lambda role: {"builder": "author", "reviewer": "reviewer", "judgment": "judge"}[role]
+        self.df.ROLES["gh"]["reviewer"] = reviewer_dir
+        self.df.gh_login = lambda role: {"builder": "author", "reviewer": "reviewer"}[role]
         config = self.clone / ".devflow" / "config.env"
         config.parent.mkdir()
         config.write_text("DEVFLOW_DEPLOY=false\n")

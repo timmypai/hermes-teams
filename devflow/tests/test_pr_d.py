@@ -215,7 +215,7 @@ class DeterministicPrFailFast(JudgmentCase):
         gated, verdict = self.df.gate("b", REPO, 7)
         self.assertEqual(verdict, "deterministic_fail")
         self.assertEqual(self.f.statuses, ["failure"])
-        self.assertEqual(self.record()["posted"], [gated["head_sha"], "failure"])
+        self.assertEqual(self.record()["posted"], [gated["head_sha"], "failure", "rev"])
 
     def test_ship_merge_refuses_with_exit_4_and_never_merges(self) -> None:
         code, out = self.ship()

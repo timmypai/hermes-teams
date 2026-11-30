@@ -47,14 +47,6 @@ HERMES = os.environ.get("DEVFLOW_HERMES_BIN", "hermes")
 HERMES_PY = os.environ.get("DEVFLOW_HERMES_PY", sys.executable)
 
 
-def judgment_identity() -> tuple[str, str | None, bool]:
-    binding = trust_lib.judgment_gh_role(ROLES)
-    logins = [gh_login(role).casefold() for role in ("builder", "reviewer", "judgment")]
-    if not all(logins) or len(set(logins)) != len(logins):
-        raise ValueError("builder, reviewer and judgment must be distinct authenticated GitHub identities")
-    return binding
-
-
 def die(msg: str) -> None:
     print(f"devflow: {msg}", file=sys.stderr)
     sys.exit(1)
@@ -237,21 +229,24 @@ def entry(slug_or_repo: str) -> dict:
 
 
 def gh_login(role: str) -> str:
-    return run(["gh", "api", "user", "--jq", ".login"], gh=role).stdout.strip()
+    result = run(["gh", "api", "user", "--jq", ".login"], gh=role, check=False)
+    if result.returncode != 0 or not (login := result.stdout.strip()):
+        raise ValueError(f"cannot verify the authenticated GitHub account for gh.{role}")
+    return login
 
 
-def ensure_access(repo: str) -> list[str]:
+def ensure_access(repo: str, logins: dict[str, str]) -> list[str]:
     """Builder and reviewer both need push access; invite + accept whichever lacks it."""
     notes = []
     perms = {r: gh_json(["api", f"repos/{repo}", "--jq", ".permissions"], gh=r, check=False) or {}
-             for r in ("builder", "reviewer")}
+             for r in logins}
     for role, other in (("builder", "reviewer"), ("reviewer", "builder")):
         if perms[role].get("push"):
             continue
         if not perms[other].get("admin"):
-            notes.append(f"{role} has no push access and {other} is not admin: add {gh_login(role)} as collaborator manually")
+            notes.append(f"{role} has no push access and {other} is not admin: add {logins[role]} as collaborator manually")
             continue
-        login = gh_login(role)
+        login = logins[role]
         run(["gh", "api", "-X", "PUT", f"repos/{repo}/collaborators/{login}", "-f", "permission=push"], gh=other)
         invites = gh_json(["api", "user/repository_invitations"], gh=role, check=False) or []
         for inv in invites:
@@ -282,14 +277,13 @@ def cmd_repo_add(a) -> None:
     repo = a.repo.strip().removeprefix("https://github.com/").removesuffix(".git").strip("/")
     if repo.count("/") != 1:
         die("use OWNER/REPO")
-    if a.create and gh_json(["repo", "view", repo, "--json", "name"], check=False) is None:
+    logins = trust_lib.gh_logins(ROLES, gh_login)
+    if a.create and gh_json(["repo", "view", repo, "--json", "name"], gh="builder", check=False) is None:
         run(["gh", "repo", "create", repo, "--public" if a.public else "--private", "--add-readme"], gh="builder")
-    info = gh_json(["repo", "view", repo, "--json", "nameWithOwner,defaultBranchRef,isPrivate,url"], check=False)
-    if info is None:
-        info = gh_json(["repo", "view", repo, "--json", "nameWithOwner,defaultBranchRef,isPrivate,url"], gh="reviewer")
+    notes = ensure_access(repo, logins)
+    info = gh_json(["repo", "view", repo, "--json", "nameWithOwner,defaultBranchRef,isPrivate,url"], gh="builder")
     repo = info["nameWithOwner"]
     default_branch = (info.get("defaultBranchRef") or {}).get("name") or "main"
-    notes = ensure_access(repo)
 
     with locked("repos"):
         state = load_state()
@@ -460,17 +454,18 @@ def cmd_repo_doctor(a) -> None:
     write or a person."""
     bad = False
     try:
-        j_role, _, j_isolated = judgment_identity()
+        trust_lib.gh_logins(ROLES, gh_login)
+        gh_verified = True
     except ValueError as err:
-        j_role, j_isolated = None, False
-        print(f"judgment credential: {err}", file=sys.stderr)
+        gh_verified = False
+        print(f"GitHub accounts: {err}", file=sys.stderr)
         bad = True
     for slug in [entry(a.slug)["slug"]] if a.slug else list(load_state()):
         e = entry(slug)
         project, actions, problems = binding_plan(slug)
         state = "ok" if not actions and not problems else ("stop" if problems else "needs-bind")
-        deploy = deploy_readiness(slug)
-        ready = all(i["ok"] for i in deploy)
+        deploy = deploy_readiness(slug) if gh_verified else []
+        ready = gh_verified and all(i["ok"] for i in deploy)
         repo_cfg = policy_lib.load_repo_config(e.get("path"))
         merge_method, _ = policy_lib.repo_merge_method(repo_cfg, POLICY)
         repo_dir = Path(e["path"]) if e.get("path") else None
@@ -486,8 +481,8 @@ def cmd_repo_doctor(a) -> None:
                           "actions": actions, "problems": problems, "deploy_ready": ready, "deploy": deploy,
                           "standard_delivery": std_delivery,
                           "agents_md_warnings": agents_warnings,
-                          "merge_method": merge_method, "judgment_token_role": j_role,
-                          "judgment_token_isolated": j_isolated},
+                          "merge_method": merge_method, "judgment_github_role": "reviewer",
+                          "github_accounts_verified": gh_verified},
                          ensure_ascii=False))
     if bad:
         sys.exit(1)
@@ -5649,7 +5644,7 @@ def pr_meta(repo: str, number: int) -> dict:
     """Title, body, head and state, plus the fingerprint a judgment is bound to (head + title + body)."""
     import hashlib
     pr = gh_json(["pr", "view", str(number), "-R", repo, "--json",
-                  "number,url,title,body,headRefOid,headRefName,state,mergeCommit"])
+                  "number,url,title,body,headRefOid,headRefName,state,mergeCommit,author"])
     pr["fingerprint"] = hashlib.sha1(json.dumps([pr["headRefOid"], pr["title"], pr["body"]]).encode()).hexdigest()[:12]
     return pr
 
@@ -6190,23 +6185,26 @@ def ensure_pr_advisor(board: str, rec: dict, epic: str | None) -> dict:
     return update_judgment(key, fp=rec["fingerprint"], advisor=TASK_ID_RE.search(out).group(0))
 
 
-def publish(rec: dict, verdict: str | None) -> dict:
+def publish(rec: dict, verdict: str | None, *, author: str) -> dict:
     """Post `devflow-judgment` on the judged head when its state changes: success with no findings
     or an advisor `ok`, failure on `revise`/`missing`, error on transient fetch failure, pending
     while the advisor is open."""
-    j_role, _, _ = judgment_identity()
+    reviewer = trust_lib.gh_logins(ROLES, gh_login)["reviewer"].casefold()
+    if not author or reviewer == author.casefold():
+        raise ValueError("judgment requires a verified PR author distinct from the GitHub reviewer")
     if rec.get("transient_error"):
         key = f"{rec['repo']}#{rec['pr']}"
         run(["gh", "api", "-X", "POST", f"repos/{rec['repo']}/statuses/{rec['head_sha']}", "-f", "state=error",
              "-f", f"context={JUDGMENT_CHECK}", "-f", "description=transient fetch failure; retry standard-delivery check"],
-            gh=j_role)
+            gh="reviewer")
         # Invalidate any stale cached `posted` marker on the same head so a later recovery re-posts cleanly.
         current = load_judgments().get(key) or {}
         if current.get("posted") and current["posted"][0] == rec["head_sha"]:
             update_judgment(key, fp=current.get("fingerprint", ""), posted=None)
-        return {**rec, "posted": [rec["head_sha"], "error"]}
+        return {**rec, "posted": [rec["head_sha"], "error", reviewer]}
     state = "success" if verdict == "ok" else "failure" if verdict in ("revise", "missing", "deterministic_fail") else "pending"
-    if rec.get("posted") == [rec["head_sha"], state]:
+    posted = [rec["head_sha"], state, reviewer]
+    if rec.get("posted") == posted:
         return rec
     current = load_judgments().get(f"{rec['repo']}#{rec['pr']}") or {}
     if current.get("fingerprint") != rec["fingerprint"]:  # superseded: its own gate() publishes
@@ -6220,9 +6218,9 @@ def publish(rec: dict, verdict: str | None) -> dict:
             "failure": fail_desc,
             "pending": "findings wait for the [ADV] advisor"}[state]
     run(["gh", "api", "-X", "POST", f"repos/{rec['repo']}/statuses/{rec['head_sha']}", "-f", f"state={state}",
-         "-f", f"context={JUDGMENT_CHECK}", "-f", f"description={desc}"], gh=j_role)
+         "-f", f"context={JUDGMENT_CHECK}", "-f", f"description={desc}"], gh="reviewer")
     key = f"{rec['repo']}#{rec['pr']}"
-    cur = update_judgment(key, fp=rec["fingerprint"], posted=[rec["head_sha"], state])
+    cur = update_judgment(key, fp=rec["fingerprint"], posted=posted)
     if cur and cur.get("fingerprint") != rec["fingerprint"]:
         # A newer fingerprint was judged and published while this post was in flight, so this post
         # may have landed last on a shared head: make the newer record post again.
@@ -6234,18 +6232,19 @@ def gate(board: str, repo: str, number: int, pr: dict | None = None) -> tuple[di
     """Judgment + advisor verdict for the PR's current effective fingerprint, published as `devflow-judgment`.
     A record for another fingerprint (a concurrent judgment won the write) is never used."""
     pr = pr or pr_meta(repo, number)
+    author = (pr.get("author") or {}).get("login") or ""
     _, _, eff_fp = resolve_pr_judgment_inputs(board, repo, number, pr)
     rec = judgment(board, repo, number, pr)
     if rec.get("fingerprint") != eff_fp:
         raise DecisionsError("PR 或其卡片範圍／政策在判斷期間被修改；重跑")
     if rec.get("transient_error"):
-        return publish(rec, None), None
+        return publish(rec, None, author=author), None
     if (rec.get("deterministic_findings") or rec.get("scope_findings")
             or (rec.get("standard_delivery") or {}).get("ok") is False):
         verdict = "deterministic_fail"
     else:
         verdict = advisor_verdict(board, rec) if rec["findings"] else "ok"
-    return publish(rec, verdict), verdict
+    return publish(rec, verdict, author=author), verdict
 
 
 def refuse(rec: dict, verdict: str | None, out: dict) -> None:
@@ -6415,7 +6414,6 @@ def cmd_check_pr(a) -> None:
             ),
         }, ensure_ascii=False, indent=2))
         sys.exit(1)
-    j_role, _, j_isolated = trust_lib.judgment_gh_role(ROLES)
     try:
         rec, verdict = gate(e["slug"], e["repo"], a.pr)
     except DecisionsError as err:
@@ -6424,10 +6422,10 @@ def cmd_check_pr(a) -> None:
     if verdict != "ok":
         refuse(rec, verdict, {"pr": rec["url"], "gate_files": rec["gate_files"], "risks": rec["risks"],
                               "needs_human_approval": bool(rec.get("needs_human_approval")),
-                              "review_loop": loop, "judgment_token_role": j_role,
-                              "judgment_token_isolated": j_isolated})
-    print(json.dumps({**rec, "verdict": verdict, "review_loop": loop, "judgment_token_role": j_role,
-                      "judgment_token_isolated": j_isolated}, ensure_ascii=False, indent=2))
+                              "review_loop": loop, "judgment_github_role": "reviewer",
+                              "github_accounts_verified": True})
+    print(json.dumps({**rec, "verdict": verdict, "review_loop": loop, "judgment_github_role": "reviewer",
+                      "github_accounts_verified": True}, ensure_ascii=False, indent=2))
 
 
 def _epic_waiting_on_user(board: str, goal_ctx: dict | None, ship_task_id: str | None = None) -> tuple[str, str] | None:

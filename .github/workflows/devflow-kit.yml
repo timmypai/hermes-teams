@@ -2,10 +2,10 @@ name: devflow-kit
 # Kit CI proves local kit behavior only; neither unit fixtures nor disposable containers are a site deployment.
 on:
   pull_request:
-    paths: ["devflow/**", "host/**", "review-kit-pr.sh", "deploy-kit.sh", ".github/workflows/devflow-kit.yml"]
+    paths: ["devflow/**", "host/**", "review-kit-pr.sh", "deploy-kit.sh", ".github/workflows/devflow-kit.yml", ".github/workflows/deploy-devflow-kit.yml"]
   push:
     branches: [main]
-    paths: ["devflow/**", "host/**", "review-kit-pr.sh", "deploy-kit.sh", ".github/workflows/devflow-kit.yml"]
+    paths: ["devflow/**", "host/**", "review-kit-pr.sh", "deploy-kit.sh", ".github/workflows/devflow-kit.yml", ".github/workflows/deploy-devflow-kit.yml"]
 permissions:
   contents: read
 env:
@@ -31,11 +31,15 @@ jobs:
           printf '%s  %s\n' '023070a287cd8cccd71515fedc843f1985bf96c436b7effaecce67290e7e0757' "$tools/actionlint.tar.gz" | sha256sum --check
           tar -xzf "$tools/actionlint.tar.gz" -C "$tools" actionlint
           # self-hosted label `devflow` is defined by the runner, not GitHub.
-          printf 'self-hosted-runner:\n  labels: [devflow]\n' > /tmp/actionlint.yaml
-          "$tools/actionlint" -config-file /tmp/actionlint.yaml devflow/templates/repo/.github/workflows/*.yml .github/workflows/devflow-kit.yml
+          printf 'self-hosted-runner:\n  labels: [devflow, devflow-kit-deploy]\n' > /tmp/actionlint.yaml
+          "$tools/actionlint" -config-file /tmp/actionlint.yaml devflow/templates/repo/.github/workflows/*.yml .github/workflows/{devflow-kit,deploy-devflow-kit}.yml
       - name: Install project test runner
         run: |
           python3 -m pip install --only-binary=:all: --require-hashes -r devflow/tests/requirements-kit.txt
+      - name: Verify isolated host broker authorization and recovery contracts
+        run: |
+          python3 -m pip install --only-binary=:all: --require-hashes -r host/requirements-kit-cd-test.txt
+          python3 -m unittest discover -s host/tests -v
       - name: Local review approval and config policy (no GitHub or SSH)
         run: bash devflow/tests/review_kit_pr.sh
       - name: runner-host never follows container-planted symlinks as root

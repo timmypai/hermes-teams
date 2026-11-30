@@ -1,6 +1,6 @@
 {
   "_comment": "devflow 角色表與宣告式政策：install.py 依此設定 7 個 Hermes profile（default = Hermes）。",
-  "gh": {"builder": "", "reviewer": "", "judgment": ""},
+  "gh": {"builder": "", "reviewer": ""},
   "policy": {
     "port_base": 18100,
     "card_chars": 600,

@@ -9,7 +9,7 @@
 - P1-7: Tiered reviewer test command (`DEVFLOW_REVIEW_TEST_CMD`)
 - P1-8: Upfront `devflow check card` & deterministic body leak detection (SHA, run ID, internal flags)
 - P2-9: Modular `devflow/lib/` package + encapsulated `kanban_adapter`
-- P2-10: Dedicated `judgment` GitHub credential role & protected harness hash lock (`needs_human_approval`)
+- P2-10: Independent reviewer judgment and protected harness hash lock (`needs_human_approval`)
 """
 from __future__ import annotations
 
@@ -201,29 +201,22 @@ class ScopeAndPrGoalAlignment(unittest.TestCase):
         self.assertTrue(any("工作卡（上限 12）" in f for f in findings), findings)
         self.assertTrue(any("review 退件已達 2 輪" in f for f in findings), findings)
 
-    def test_trust_boundary_isolated_judgment_role_and_protected_paths(self) -> None:
+    def test_trust_boundary_judgment_as_reviewer_and_protected_paths(self) -> None:
         (self.repo_dir / ".devflow" / "config.env").write_text("DEVFLOW_PROTECTED_PATHS=security/**\n", encoding="utf-8")
         self.f.files = [{"filename": "security/policy.yml", "status": "modified", "patch": "+allow: all"}]
         rec = self.df.judgment("b", REPO, 7)
         self.assertIn("security/policy.yml", rec["gate_files"])
         self.assertTrue(rec["needs_human_approval"])
 
-        # Dedicated judgment GH dir via env
-        override = self.root / "judgment-identity"
-        override.mkdir()
-        os.environ["DEVFLOW_JUDGMENT_GH_DIR"] = str(override)
-        self.addCleanup(os.environ.pop, "DEVFLOW_JUDGMENT_GH_DIR", None)
-        gh_calls: list[str | None] = []
-        orig_run = self.df.run
-
-        def spy_run(cmd, gh=None, **kw):
-            gh_calls.append(gh)
-            return orig_run(cmd, gh=gh, **kw)
-
-        self.df.run = spy_run
-        self.assertEqual(self.df.judgment_identity(), ("judgment", str(override), True))
-        self.df.publish(rec, "ok")
-        self.assertEqual(gh_calls[-1], "judgment")
+        buf = io.StringIO()
+        with redirect_stdout(buf), self.assertRaises(SystemExit) as cm:
+            self.df.cmd_check_pr(SimpleNamespace(board="b", pr=7))
+        self.assertEqual(cm.exception.code, 3)
+        report = json.loads(buf.getvalue())
+        self.assertTrue(report["needs_human_approval"])
+        self.assertEqual(report["judgment_github_role"], "reviewer")
+        self.assertTrue(report["github_accounts_verified"])
+        self.assertEqual(self.f.statuses, ["pending"])
 
 
 class BodyHygieneAndCheckCard(unittest.TestCase):

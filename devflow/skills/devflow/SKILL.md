@@ -45,7 +45,7 @@ metadata:
 ## 5. 推進、阻擋與身分
 - 每輪結束呼叫適用的終結工具（`complete`／`request_review`／`request_changes`／`block`），長操作用 `kanban_heartbeat`。worker 用 `kanban_*` 改看板；需 edit／archive／link／unlink／assign／resume 由 orchestrator 用 `devflow-ops`。不改 Hermes runtime 或另起 scheduler。
 - `capability` 是缺權限／工具；`needs_input` 是需要人決定或必要判斷不可取得；`dependency` 用於等待已連結的前置卡或 pipeline 停點。一般提問首行 `問題：<具體問題>？選項：A / B（建議 A）`，下列背景與後果；要使用者動手就明說「做完回覆『完成』」。核准題保留原問題與完整版本、原請求碼／計畫雜湊。
-- 受保護檔 `devflow approve` 和 `devflow approve-plan` 只由 operator 在獨立受保護 runtime 親自記錄，Bot Chat／worker 不代跑。builder、reviewer、judgment 分開身分與憑證；目錄名與 UID 檢查本身不是 OS 隔離。沒有憑證／執行隔離不作可信交付。不輸出秘密，不在有寫入憑證的環境跑 PR 程式。
+- 受保護檔 `devflow approve` 和 `devflow approve-plan` 只由 operator 在獨立受保護 runtime 親自記錄，Bot Chat／worker 不代跑。GitHub 只用不同登入、不同憑證目錄的 builder 與 reviewer；`devflow-judgment` 固定由 reviewer 送出，不改用 builder。登入、目錄及 UID 檢查不是 OS 隔離。沒有憑證／執行隔離不作可信交付。不輸出秘密，不在有寫入憑證的環境跑 PR 程式。
 - 同卡退件到 `max_review_rounds`（預設 2）即熔斷，由 orchestrator／architect 重檢根因；計畫、卡片與回合預算照 `roles.json`，不靠重派或換模型放行。
 - 已授權的部署／正式操作只走指定的受保護 workflow；現行公版為手動 dispatch，不隨 merge 部署。與 repo 強制政策不相容就停止，不覆寫政策或使用其他通道。
 - 回答阻塞題、轉交 operator 核准、擴充 scope 或推進 pipeline：`skill_view devflow-chat`。查完整參數：`skill_view devflow-cli`。各角色額外方法論依 `roles.json` 分配，不安裝私有替代流程。
