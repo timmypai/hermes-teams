@@ -11,15 +11,24 @@ from urllib.request import Request, urlopen
 SHA = re.compile(r"[0-9a-f]{40}\Z")
 DIGEST = re.compile(r"[0-9a-f]{64}\Z")
 REVIEW_STATES = {"APPROVED", "CHANGES_REQUESTED", "DISMISSED"}
+WORKFLOW_FILE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*\.ya?ml\Z")
 
 
 def require(condition, message):
     if not condition:
         raise ValueError(message)
 
+def required_workflows(value):
+    names = value.split()
+    require(names and len(names) == len(set(names)) and all(WORKFLOW_FILE.fullmatch(name) for name in names),
+            "set a nonempty list of distinct required CI workflow filenames")
+    return names
+
+
 
 def check_source(env):
     sha, branch = env["EXPECTED_SHA"], env["DEFAULT_BRANCH"]
+    workflows = required_workflows(env["REQUIRED_CI_WORKFLOWS"])
     require(SHA.fullmatch(sha) and DIGEST.fullmatch(env["EXPECTED_CURRENT_CLI_SHA256"]), "full source and installed CLI digests required")
     require(env["GITHUB_EVENT_NAME"] == "workflow_dispatch" and env["GITHUB_RUN_ATTEMPT"] == "1", "dispatch a new run, not a rerun")
     require(env["GITHUB_REF"] == f"refs/heads/{branch}" and env["GITHUB_SHA"] == sha, "dispatch the approved default-branch tip")
@@ -35,6 +44,12 @@ def check_source(env):
         with urlopen(req, timeout=10) as response:
             return json.load(response)
 
+    pr = require_reviewed_tip(get, sha, branch, workflows)
+    print(f"Approved default-branch source {sha}; PR #{pr} and required push CI verified: {', '.join(workflows)}")
+
+
+def require_reviewed_tip(get, sha, branch, workflows):
+    """Verify deployment evidence independently of the trigger and runner transport."""
     def pages(path):
         # Bound audit work, never accept a truncated review inventory.
         for page in range(1, 21):
@@ -57,11 +72,11 @@ def check_source(env):
             effective[user["id"]] = review
     require(effective and any(r["state"] == "APPROVED" and r["commit_id"] == pr["head"]["sha"] for r in effective.values())
             and not any(r["state"] == "CHANGES_REQUESTED" for r in effective.values()), "missing effective independent approval of the merged PR head")
-    for workflow in ("ci.yml", "devflow-kit.yml"):
+    for workflow in workflows:
         runs = get(f"/actions/workflows/{workflow}/runs", event="push", branch=branch, head_sha=sha, per_page=1)["workflow_runs"]
         require(len(runs) == 1 and runs[0]["head_sha"] == sha and runs[0]["head_branch"] == branch
                 and runs[0]["event"] == "push" and runs[0]["conclusion"] == "success", f"missing successful push CI: {workflow}")
-    print(f"Approved default-branch source {sha}; PR #{pr['number']} and both push workflows verified")
+    return pr["number"]
 
 
 if __name__ == "__main__":

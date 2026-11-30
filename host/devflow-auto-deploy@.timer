@@ -1,0 +1,10 @@
+[Unit]
+Description=Reconcile reviewed DevFlow deployments (%i)
+
+[Timer]
+OnBootSec=30s
+OnUnitInactiveSec=30s
+AccuracySec=5s
+
+[Install]
+WantedBy=timers.target

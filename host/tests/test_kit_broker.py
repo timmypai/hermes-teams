@@ -40,7 +40,8 @@ class BrokerTest(unittest.TestCase):
         state = self.enterContext(tempfile.TemporaryDirectory())
         self.settings = {"KIT_REPOSITORY": "octo/kit", "KIT_REPOSITORY_ID": "74", "KIT_REPOSITORY_OWNER_ID": "65",
                          "KIT_DEFAULT_BRANCH": "release/current", "KIT_ENVIRONMENT": "Prod:Kit",
-                         "KIT_OIDC_AUDIENCE": AUDIENCE, "KIT_STATE_DIR": state, "KIT_CONTAINER": "kit-controller"}
+                         "KIT_OIDC_AUDIENCE": AUDIENCE, "KIT_STATE_DIR": state, "KIT_CONTAINER": "kit-controller",
+                         "KIT_DISPATCH_ACTOR_ID": "15"}
         self.site = broker.read_config(self.settings)
         now = int(time.time())
         self.claims = {"iss": "https://token.actions.githubusercontent.com", "aud": AUDIENCE,
@@ -108,28 +109,47 @@ class BrokerTest(unittest.TestCase):
                     self.assert_rejected(code, broker.consume_run, self.site, state_fd, self.authorize(**changes))
             broker.consume_run(self.site, state_fd, self.authorize(run_number="98", run_id="9876543211", jti="next-token"))
 
-    def test_environment_approval_cannot_be_self_approval_or_apply_to_another_run(self):
+    def test_site_requires_an_explicit_immutable_dispatch_actor_id(self):
+        for value in ("", "deploy-app[bot]", "015", "-15"):
+            with self.subTest(value=value):
+                self.assert_rejected("misconfigured", broker.read_config,
+                                     self.settings | {"KIT_DISPATCH_ACTOR_ID": value})
+
+    def test_app_dispatch_must_match_the_signed_run_and_have_successful_source(self):
         grant = self.authorize()
+        app = {"id": 15, "type": "Bot"}
+        human = {"id": 2, "type": "User"}
         run = {"id": int(grant.run_id), "run_number": grant.run_number, "run_attempt": 1,
                "event": "workflow_dispatch", "path": broker.WORKFLOW, "head_sha": grant.sha,
-               "head_branch": self.site.branch, "actor": {"id": 1}, "triggering_actor": {"id": 1},
+               "head_branch": self.site.branch, "actor": app, "triggering_actor": app,
                "head_repository": {"id": 74}, "repository": {"id": 74}}
         environment = {"id": 42, "name": self.site.environment, "can_admins_bypass": False,
-                       "deployment_branch_policy": {"custom_branch_policies": True},
-                       "protection_rules": [{"type": "required_reviewers", "prevent_self_review": True,
-                                             "reviewers": [{"type": "User", "reviewer": {"id": i}} for i in (1, 2)]}]}
-        approval = {"environments": [{"id": 42}], "state": "approved", "user": {"type": "User", "id": 2}}
+                       "deployment_branch_policy": {"protected_branches": False, "custom_branch_policies": True}}
         jobs = {"total_count": 1, "jobs": [{"name": "source", "conclusion": "success"}]}
-        broker.require_approval(self.site, grant, run, environment, [approval], jobs)
+        broker.require_app_run(self.site, grant, run, environment, jobs)
         for code, records in (
-            ("run_binding_changed", (run | {"run_attempt": 2}, environment, [approval], jobs)),
-            ("environment_unprotected", (run, environment | {"can_admins_bypass": True}, [approval], jobs)),
-            ("independent_approval_missing", (run, environment, [approval | {"user": {"type": "User", "id": 1}}], jobs)),
-            ("independent_approval_missing", (run, environment, [approval | {"environments": [{"id": 24}]}], jobs)),
-            ("source_validation_missing", (run, environment, [approval], jobs | {"total_count": 2})),
+            ("run_binding_changed", (run | {"run_attempt": 2}, environment, jobs)),
+            ("run_binding_changed", (run | {"head_sha": "c" * 40}, environment, jobs)),
+            ("environment_unprotected", (run, environment | {"can_admins_bypass": True}, jobs)),
+            ("dispatch_actor_unauthorized", (run | {"actor": human, "triggering_actor": human}, environment, jobs)),
+            ("dispatch_actor_unauthorized", (run | {"actor": {"id": 15, "type": "User"}}, environment, jobs)),
+            ("dispatch_actor_unauthorized", (run | {"triggering_actor": app | {"id": 16}}, environment, jobs)),
+            ("github_unavailable", ({key: val for key, val in run.items() if key != "triggering_actor"}, environment, jobs)),
+            ("source_validation_missing", (run, environment, {"total_count": 0, "jobs": []})),
+            ("source_validation_missing", (run, environment, jobs | {"total_count": 2})),
+            ("source_validation_missing", (run, environment, {"total_count": 1, "jobs": [
+                {"name": "source", "conclusion": "failure"}]})),
         ):
-            with self.subTest(code=code):
-                self.assert_rejected(code, broker.require_approval, self.site, grant, *records)
+            with self.subTest(code=code, records=records):
+                self.assert_rejected(code, broker.require_app_run, self.site, grant, *records)
+
+    def test_environment_can_deploy_only_the_literal_default_branch(self):
+        rule = {"type": "branch", "name": "release/current"}
+        broker.require_default_branch_policy(self.site, {"total_count": 1, "branch_policies": [rule]})
+        for rules in ([], [rule | {"name": "release/*"}], [rule | {"type": "tag"}], [rule, rule]):
+            with self.subTest(rules=rules):
+                self.assert_rejected("environment_unprotected", broker.require_default_branch_policy, self.site,
+                                     {"total_count": len(rules), "branch_policies": rules})
 
     def test_request_is_one_bounded_json_line_with_no_extra_fields(self):
         payload = {"token": "abc.def.ghi", "expected_current_cli_sha256": DIGEST}

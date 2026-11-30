@@ -1,0 +1,15 @@
+[Unit]
+Description=DevFlow automatic deployment coordinator (%i)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -I /usr/local/libexec/devflow-auto-cd/auto-deploy.py /etc/devflow-auto-cd/sites/%i.json
+StateDirectory=devflow-auto-cd/%i
+StateDirectoryMode=0700
+UMask=0077
+TimeoutStartSec=3min
+NoNewPrivileges=yes
+ProtectSystem=strict
+PrivateTmp=yes

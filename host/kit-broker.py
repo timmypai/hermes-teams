@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import re
+import runpy
 import socket
 import sqlite3
 import stat
@@ -16,7 +17,7 @@ import subprocess
 import sys
 import time
 from urllib import request
-from urllib.parse import quote
+from urllib.parse import quote, urlencode
 
 import jwt
 
@@ -57,6 +58,7 @@ class Config:
     audience: str
     state_dir: Path
     container: str
+    dispatch_actor_id: int
 
     @property
     def ref(self):
@@ -95,8 +97,9 @@ def read_config(env):
         raise Rejected("misconfigured")
     repo_id = setting("REPOSITORY_ID", 18)
     owner_id = setting("REPOSITORY_OWNER_ID", 18)
+    actor_id = setting("DISPATCH_ACTOR_ID", 18)
     branch = setting("DEFAULT_BRANCH", 250)
-    if (not matches(ID, repo_id) or not matches(ID, owner_id)
+    if (not matches(ID, repo_id) or not matches(ID, owner_id) or not matches(ID, actor_id)
             or branch == "@" or branch.startswith("-") or branch.endswith(".")
             or ".." in branch or "@{" in branch or re.search(r"[\s~^:?*\[\\]", branch)
             or any(not part or part.startswith(".") or part.endswith(".lock") for part in branch.split("/"))):
@@ -106,7 +109,7 @@ def read_config(env):
     if not state.is_absolute() or ".." in state.parts or not matches(CONTAINER, container):
         raise Rejected("misconfigured")
     return Config(repo, repo_id, owner_id, branch, setting("ENVIRONMENT", 255),
-                  setting("OIDC_AUDIENCE", 1024), state, container)
+                  setting("OIDC_AUDIENCE", 1024), state, container, int(actor_id))
 
 
 def json_object(pairs):
@@ -238,45 +241,68 @@ def require_current_tip(config, sha):
         raise Rejected("stale_revision")
 
 
-def require_approval(config, grant, run, environment, reviews, jobs):
-    """Verify GitHub records for the exact signed run and protected environment."""
+def require_app_run(config, grant, run, environment, jobs):
+    """Verify the exact signed run was dispatched by the configured GitHub App bot."""
     try:
         repo_id = int(config.repository_id)
-        actor_id = run["actor"]["id"]
         if (run["id"] != int(grant.run_id) or run["run_number"] != grant.run_number or run["run_attempt"] != 1
                 or run["event"] != "workflow_dispatch" or run["path"] != WORKFLOW or run["head_sha"] != grant.sha
                 or run["head_branch"] != config.branch or run["repository"]["id"] != repo_id
-                or run["head_repository"]["id"] != repo_id or run["triggering_actor"]["id"] != actor_id):
+                or run["head_repository"]["id"] != repo_id):
             raise Rejected("run_binding_changed")
-        env_id = environment["id"]
-        if (type(env_id) is not int or environment["name"] != config.environment
-                or environment["can_admins_bypass"] is not False or not environment["deployment_branch_policy"]):
+        for actor in (run["actor"], run["triggering_actor"]):
+            if (not isinstance(actor, dict) or type(actor.get("id")) is not int
+                    or actor["id"] != config.dispatch_actor_id or actor.get("type") != "Bot"):
+                raise Rejected("dispatch_actor_unauthorized")
+        policy = environment["deployment_branch_policy"]
+        if (type(environment["id"]) is not int or environment["name"] != config.environment
+                or environment["can_admins_bypass"] is not False or not isinstance(policy, dict)
+                or policy.get("protected_branches") is not False or policy.get("custom_branch_policies") is not True):
             raise Rejected("environment_unprotected")
-        reviewers = {r["reviewer"]["id"] for rule in environment["protection_rules"]
-                     if rule["type"] == "required_reviewers" and rule.get("prevent_self_review") is True
-                     for r in rule["reviewers"] if r["type"] == "User"}
-        if not reviewers:
-            raise Rejected("environment_unprotected")
-        approvals = [r for r in reviews if any(e["id"] == env_id for e in r["environments"])]
-        if (not approvals or not all(r["state"] == "approved" for r in approvals)
-                or not any(r["user"]["type"] == "User" and r["user"]["id"] != actor_id
-                           and r["user"]["id"] in reviewers for r in approvals)):
-            raise Rejected("independent_approval_missing")
-        if (jobs["total_count"] != len(jobs["jobs"])
-                or len([job for job in jobs["jobs"] if job["name"] == "source" and job["conclusion"] == "success"]) != 1):
+        source = [job for job in jobs["jobs"] if job["name"] == "source"]
+        if (jobs["total_count"] != len(jobs["jobs"]) or len(source) != 1
+                or source[0]["conclusion"] != "success"):
             raise Rejected("source_validation_missing")
     except (KeyError, TypeError, ValueError):
         raise Rejected("github_unavailable") from None
 
 
-def require_approved_run(config, grant):
-    # Read from GitHub outside the workflow: a runner cannot assert its own approval.
+def require_default_branch_policy(config, policies):
+    if (not isinstance(policies, dict) or type(policies.get("total_count")) is not int
+            or policies["total_count"] != 1 or not isinstance(policies.get("branch_policies"), list)
+            or len(policies["branch_policies"]) != 1):
+        raise Rejected("environment_unprotected")
+    rule = policies["branch_policies"][0]
+    if not isinstance(rule, dict) or rule.get("type") != "branch" or rule.get("name") != config.branch:
+        raise Rejected("environment_unprotected")
+
+
+def require_dispatched_run(config, grant):
+    # Use GitHub records fetched by the host, not assertions supplied by the runner.
     api = f"{API}/repos/{config.repository}"
     run = f"{api}/actions/runs/{grant.run_id}"
-    require_approval(config, grant, public_json(run),
-                     public_json(f"{api}/environments/{quote(config.environment, safe='')}"),
-                     public_json(run + "/approvals"),
-                     public_json(run + "/jobs?filter=latest&per_page=100"))
+    environment = f"{api}/environments/{quote(config.environment, safe='')}"
+    require_app_run(config, grant, public_json(run), public_json(environment),
+                    public_json(run + "/jobs?filter=latest&per_page=100"))
+    require_default_branch_policy(config, public_json(environment + "/deployment-branch-policies?per_page=2"))
+
+
+def require_reviewed_source(config, grant):
+    """Recheck the source using host policy, not a runner-provided CI list."""
+    gate = runpy.run_path(str(Path(__file__).resolve().with_name("kit-deploy-source.py")))
+    base = f"{API}/repos/{config.repository}"
+
+    def get(path, **query):
+        return public_json(base + path + ("?" + urlencode(query) if query else ""))
+
+    try:
+        workflows = gate["required_workflows"](os.environ["KIT_REQUIRED_CI_WORKFLOWS"])
+    except (KeyError, ValueError):
+        raise Rejected("misconfigured") from None
+    try:
+        gate["require_reviewed_tip"](get, grant.sha, config.branch, workflows)
+    except (KeyError, TypeError, ValueError):
+        raise Rejected("source_validation_missing") from None
 
 
 @contextmanager
@@ -356,7 +382,8 @@ def handle(conn, config):
     grant = authorize(token, config)
     with install_lock(config.state_dir) as state_fd:
         require_current_tip(config, grant.sha)
-        require_approved_run(config, grant)
+        require_dispatched_run(config, grant)
+        require_reviewed_source(config, grant)
         if grant.expires_at <= time.time():
             raise Rejected("unauthorized")
         # A run is spent before invoking any install, even if it later fails.
