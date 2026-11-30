@@ -120,7 +120,7 @@ class RolloutFilesystemTests(unittest.TestCase):
             root = Path(directory)
             data, archive = root / "data", root / "source.tar"
             kit = data / "devflow"
-            for relative in ("bin", "state", "vendor", "runner/requests", "runner/status", "roles"):
+            for relative in ("bin", "state", "vendor", "runner/requests", "runner/status", "diagnose", "roles"):
                 (kit / relative).mkdir(parents=True)
                 (kit / relative / "old").write_text(relative)
             (kit / "config.json").write_text("site configuration")
@@ -136,9 +136,9 @@ class RolloutFilesystemTests(unittest.TestCase):
                              hashlib.sha256(b"candidate\n").hexdigest())
             self.assertEqual((kit / "bin/devflow").stat().st_mode & 0o777, 0o755)
             self.assertEqual((kit / "config.json").read_text(), "site configuration")
-            for relative in ("state", "vendor", "runner/requests"):
+            for relative in ("state", "vendor", "runner/requests", "runner/status", "diagnose"):
                 self.assertEqual((kit / relative / "old").read_text(), relative)
-            for relative in ("bin/old", "runner/status", "roles"):
+            for relative in ("bin/old", "roles"):
                 self.assertFalse((kit / relative).exists())
             self.assertEqual((data / "profile.yaml").read_text(), "existing profile")
 

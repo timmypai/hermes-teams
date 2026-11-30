@@ -35,8 +35,8 @@ CP = "/usr/bin/cp"
 SHA = re.compile(r"[0-9a-f]{40}")
 DIGEST = re.compile(r"[0-9a-f]{64}")
 SAFE_PATH = re.compile(r"(/[A-Za-z0-9._-]+)+")
-RUNTIME_ONLY = {"config.json", "state", "vendor", "runner", "roles", "diagnose", SOURCE_RECEIPT.name}
-PRESERVE = ("state", "vendor", "runner/requests")
+PRESERVE = ("state", "vendor", "runner", "diagnose")
+RUNTIME_ONLY = {*PRESERVE, DEFAULT_CONFIG.name, "roles", SOURCE_RECEIPT.name}
 LONG = 600
 LIBC = ctypes.CDLL(None, use_errno=True)
 
@@ -282,11 +282,11 @@ def replace_kit(data, archive, config, uid, gid):
             os.chown(current, uid, gid)
             for name in files:
                 os.chown(Path(current) / name, uid, gid)
-        keep = [(path, stat.S_ISDIR) for path in PRESERVE]
-        if config:
-            keep.append((config, stat.S_ISREG))
-        found = [(path, real_path(old, path, kind, optional=path != config or config == Path("config.json")))
-                 for path, kind in keep]
+        keep = [(path, stat.S_ISDIR, True) for path in PRESERVE]
+        keep.append((Path(DEFAULT_CONFIG.name), stat.S_ISREG, True))
+        if config and config != Path(DEFAULT_CONFIG.name):
+            keep.append((config, stat.S_ISREG, False))
+        found = [(path, real_path(old, path, kind, optional=optional)) for path, kind, optional in keep]
         for path, existing in found:
             if existing is None:
                 continue
