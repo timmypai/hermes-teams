@@ -31,7 +31,7 @@ jobs:
           printf '%s  %s\n' '023070a287cd8cccd71515fedc843f1985bf96c436b7effaecce67290e7e0757' "$tools/actionlint.tar.gz" | sha256sum --check
           tar -xzf "$tools/actionlint.tar.gz" -C "$tools" actionlint
           # self-hosted label `devflow` is defined by the runner, not GitHub.
-          printf 'self-hosted-runner:\n  labels: [devflow, devflow-kit-deploy]\n' > /tmp/actionlint.yaml
+          printf 'self-hosted-runner:\n  labels: [devflow]\n' > /tmp/actionlint.yaml
           "$tools/actionlint" -config-file /tmp/actionlint.yaml devflow/templates/repo/.github/workflows/*.yml .github/workflows/{devflow-kit,deploy-devflow-kit}.yml
       - name: Install project test runner
         run: |

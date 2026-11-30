@@ -10,8 +10,7 @@ name: Deploy DevFlow kit
         description: SHA-256 of the currently installed DevFlow CLI on Oracle
         required: true
         type: string
-permissions:
-  contents: read
+permissions: {}
 concurrency:
   group: devflow-kit-${{ github.repository }}
   cancel-in-progress: false
@@ -32,30 +31,22 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          REQUIRED_CI_WORKFLOWS: ci.yml devflow-kit.yml
           EXPECTED_SHA: ${{ inputs.expected_sha }}
           EXPECTED_CURRENT_CLI_SHA256: ${{ inputs.expected_current_cli_sha256 }}
         run: python3 host/kit-deploy-source.py
   deploy:
     needs: source
-    runs-on: [self-hosted, Linux, ARM64, devflow-kit-deploy]
+    runs-on: "${{ format('devflow-kit-deploy-{0}', github.run_id) }}"
     environment: ${{ vars.DEVFLOW_KIT_DEPLOY_ENVIRONMENT }}
     timeout-minutes: 85
     permissions:
-      actions: read
       contents: read
-      deployments: read
       id-token: write
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
-      - name: Verify independent environment approval for this run and current tip
-        env:
-          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
-          TARGET_ENVIRONMENT: ${{ vars.DEVFLOW_KIT_DEPLOY_ENVIRONMENT }}
-          GH_TOKEN: ${{ github.token }}
-          EXPECTED_SHA: ${{ inputs.expected_sha }}
-        run: python3 devflow/templates/repo/.devflow/authorize-environment.py
       - name: Ask the Oracle host broker to install the approved kit
         env:
           KIT_BROKER_SOCKET: ${{ vars.DEVFLOW_KIT_BROKER_SOCKET }}

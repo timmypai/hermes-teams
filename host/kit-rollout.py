@@ -601,6 +601,15 @@ class Rollout:
             path_setting("controller PATH", entry)
         self.wait_health(20)
 
+    def current_digest(self):
+        meta = self.inspect(self.settings.container)
+        self.validate_bind(meta)
+        require(meta["running"] and meta["status"] == "running" and DIGEST.fullmatch(meta["id"]) and
+                re.fullmatch(r"sha256:[0-9a-f]{64}", meta["image"]), "configured controller is not a running fixed image")
+        self.controller_id, self.image_id = meta["id"], meta["image"]
+        self.wait_health(20)
+        return self.readback(self.data.lstat().st_ino, None)["sha"]
+
     def readback(self, inode, digest, *, source=None):
         meta = self.inspect(self.controller_id)
         self.validate_bind(meta)
@@ -608,7 +617,8 @@ class Rollout:
         result = json.loads(self.docker("read controller CLI digest and data identity", "exec", "--interactive", "--user",
                                         self.settings.user, self.controller_id, self.settings.python, "-I", "-",
                                         "--fs-readback", DATA, input_bytes=self.script))
-        require(result["inode"] == inode and result["sha"] == digest,
+        require(result["inode"] == inode and DIGEST.fullmatch(result["sha"]) and
+                (digest is None or result["sha"] == digest),
                 "controller's mounted data identity or CLI digest differs")
         require(source is None or result["source"] == source, "controller did not read back the installed source revision")
         return result
@@ -876,6 +886,9 @@ def main():
         args = sys.argv[1:]
         if args and args[0].startswith("--fs-"):
             result = child_operation(args)
+        elif args == ["--read-current"]:
+            print(Rollout(Settings.load(), None, None).current_digest())
+            return 0
         else:
             require(len(args) == 2 and SHA.fullmatch(args[0]) and DIGEST.fullmatch(args[1]),
                     "expected a full authorized commit SHA and knownhealthy CLI SHA-256")
