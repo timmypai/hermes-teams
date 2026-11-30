@@ -111,11 +111,11 @@ class GitHub:
         self.repo_path = "/repos/" + config["repository"]
         self.opener = request.build_opener(request.ProxyHandler({}), NoRedirect())
 
-    def call(self, token, path, *, data=None, expected=200, **query):
+    def call(self, token, path, *, data=None, expected=200, version=API_VERSION, **query):
         url = API + path + ("?" + urlencode(query) if query else "")
         req = request.Request(url, data=None if data is None else json.dumps(data).encode(), headers={
             "Accept": "application/vnd.github+json", "Content-Type": "application/json",
-            "Authorization": f"Bearer {token}", "X-GitHub-Api-Version": API_VERSION, "User-Agent": "auto-deploy",
+            "Authorization": f"Bearer {token}", "X-GitHub-Api-Version": version, "User-Agent": "auto-deploy",
         })
         try:
             with self.opener.open(req, timeout=10) as response:
@@ -241,7 +241,7 @@ def dispatch(github, config, read_token, db, gate):
     branch, sha = github.tip(read_token)
     if db.execute("SELECT 1 FROM deployments WHERE sha = ?", (sha,)).fetchone() is not None:
         return
-    get = lambda path, **query: github.repo(read_token, path, **query)
+    get = lambda path, **query: github.repo(read_token, path, version=gate["API_VERSION"], **query)
     try:
         gate["require_reviewed_tip"](get, sha, branch, config["required_ci_workflows"])
     except ValueError as exc:

@@ -8,6 +8,8 @@ from urllib.parse import quote, urlencode
 from urllib.request import Request, urlopen
 
 
+# This REST version includes merge_commit_sha in the commit-to-PR records.
+API_VERSION = "2022-11-28"
 SHA = re.compile(r"[0-9a-f]{40}\Z")
 DIGEST = re.compile(r"[0-9a-f]{64}\Z")
 REVIEW_STATES = {"APPROVED", "CHANGES_REQUESTED", "DISMISSED"}
@@ -40,7 +42,8 @@ def check_source(env):
 
     def get(path, **query):
         url = api + repos + path + ("?" + urlencode(query) if query else "")
-        req = Request(url, headers={"Accept": "application/vnd.github+json", "Authorization": f"Bearer {env['GH_TOKEN']}"})
+        req = Request(url, headers={"Accept": "application/vnd.github+json", "Authorization": f"Bearer {env['GH_TOKEN']}",
+                                    "X-GitHub-Api-Version": API_VERSION})
         with urlopen(req, timeout=10) as response:
             return json.load(response)
 

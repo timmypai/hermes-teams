@@ -159,11 +159,13 @@ class NoRedirect(request.HTTPRedirectHandler):
         return None
 
 
-def public_json(url):
+def public_json(url, *, version=None):
     # This client never sends the job token or GitHub credentials to either endpoint.
     opener = request.build_opener(request.ProxyHandler({}), NoRedirect())
     req = request.Request(url, headers={"Accept": "application/json", "User-Agent": "devflow-kit-broker",
                                         "Cache-Control": "no-cache"})
+    if version is not None:
+        req.add_header("X-GitHub-Api-Version", version)
     try:
         with opener.open(req, timeout=IO_TIMEOUT) as response:
             body = response.read(UPSTREAM_LIMIT + 1)
@@ -293,7 +295,7 @@ def require_reviewed_source(config, grant):
     base = f"{API}/repos/{config.repository}"
 
     def get(path, **query):
-        return public_json(base + path + ("?" + urlencode(query) if query else ""))
+        return public_json(base + path + ("?" + urlencode(query) if query else ""), version=gate["API_VERSION"])
 
     try:
         workflows = gate["required_workflows"](os.environ["KIT_REQUIRED_CI_WORKFLOWS"])
