@@ -361,8 +361,14 @@ class FilesystemBudget:
             return int(value)
 
         budget = cls(duration("KIT_ARCHIVE_COPY_SECONDS"), duration("KIT_TREE_VERIFY_SECONDS"))
-        # Leave room under the 120-minute broker cap for installer and cutover.
-        require(budget.copy_stage <= 90 * 60, "filesystem copy-stage budget exceeds 90 minutes")
+        # Four further filesystem phases plus reserve for fetch, installer,
+        # Docker operations and cutover. systemd still caps stalled host I/O.
+        require(budget.copy_stage + 4 * budget.verify + 40 * 60 <= 180 * 60,
+                "normal rollout budget exceeds 180 minutes")
+        # Recovery can fingerprint the retained original and discard the
+        # failed candidate; leave ten minutes for restart and readback.
+        require(2 * budget.verify + 10 * 60 <= 40 * 60,
+                "recovery budget exceeds 40 minutes")
         return budget
 
 

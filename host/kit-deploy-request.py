@@ -29,8 +29,8 @@ def request_deployment(env):
         raise ValueError("GitHub did not return a bounded job identity")
 
     with socket.socket(socket.AF_UNIX) as sock:
-        # Allow the 120-minute broker limit plus its 20-minute recovery stop window.
-        sock.settimeout(145 * 60)
+        # Allow the 180-minute broker limit plus its 40-minute recovery stop window.
+        sock.settimeout(225 * 60)
         sock.connect(str(path))
         sock.sendall(json.dumps({"token": token, "expected_current_cli_sha256": previous}).encode() + b"\n")
         with sock.makefile("rb") as stream:

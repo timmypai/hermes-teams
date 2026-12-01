@@ -25,8 +25,10 @@ class RolloutFilesystemTests(unittest.TestCase):
     def test_copy_budget_reserves_time_for_both_fingerprints_and_walks(self):
         site = {"KIT_ARCHIVE_COPY_SECONDS": "1800", "KIT_TREE_VERIFY_SECONDS": "900"}
         self.assertEqual(rollout.FilesystemBudget.load(site).copy_stage, 3720)
-        with self.assertRaisesRegex(rollout.RolloutError, "exceeds 90 minutes"):
+        with self.assertRaisesRegex(rollout.RolloutError, "normal rollout budget"):
             rollout.FilesystemBudget.load(site | {"KIT_ARCHIVE_COPY_SECONDS": "3600"})
+        with self.assertRaisesRegex(rollout.RolloutError, "recovery budget"):
+            rollout.FilesystemBudget.load(site | {"KIT_TREE_VERIFY_SECONDS": "901"})
         with self.assertRaisesRegex(rollout.RolloutError, "KIT_TREE_VERIFY_SECONDS"):
             rollout.FilesystemBudget.load({"KIT_ARCHIVE_COPY_SECONDS": "1800"})
 
