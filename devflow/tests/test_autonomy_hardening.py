@@ -89,6 +89,76 @@ class WorkerCuratorAndManagedProfileSkillsTests(unittest.TestCase):
         (bundled_github / "SKILL.md").write_text("# clean upstream github skill\n", encoding="utf-8")
         self.assertEqual(prompt_audit.audit_managed_profile_skills(tmp, roles), [])
 
+    def test_review_skill_does_not_reference_removed_advisor_retry_policy_keys(self) -> None:
+        roles = json.loads((KIT / "roles.json").read_text(encoding="utf-8"))
+        review_skill = (KIT / "skills" / "devflow-review" / "SKILL.md").read_text(encoding="utf-8")
+        for key in ("advisor_retry_seconds", "advisor_max_retries"):
+            self.assertNotIn(key, roles["policy"])
+            self.assertNotIn(key, review_skill)
+
+    def test_install_audit_worker_profile_skills_logs_drift_warnings_and_is_called_by_main(self) -> None:
+        import ast
+        import importlib.util
+        from unittest import mock
+
+        tmp = Path(tempfile.mkdtemp(prefix="devflow-install-audit-"))
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        data_dir = tmp / "data"
+        root_dir = tmp / "root"
+        root_dir.mkdir(parents=True)
+        shutil.copy(KIT / "roles.json", root_dir / "roles.json")
+
+        orch_skills = data_dir / "profiles" / "orchestrator" / "skills"
+        rogue = orch_skills / "self-learned-shortcut"
+        rogue.mkdir(parents=True)
+        (rogue / "SKILL.md").write_text("# rogue\n", encoding="utf-8")
+        (orch_skills / ".usage.json").write_text(
+            json.dumps({"self-learned-shortcut": {"created_by": "learn"}}), encoding="utf-8"
+        )
+
+        fake_bin = tmp / "fake-bin"
+        fake_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        fake_bin.chmod(0o755)
+
+        # Verify install.py's main() actually calls audit_worker_profile_skills() (AST check, not substring).
+        tree = ast.parse((KIT / "install.py").read_text(encoding="utf-8"))
+        main_fn = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "main")
+        main_calls = {
+            node.func.id
+            for node in ast.walk(main_fn)
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+        }
+        self.assertIn("audit_worker_profile_skills", main_calls)
+
+        # Import install.py in isolation and run audit_worker_profile_skills() directly.
+        env = {
+            "DEVFLOW_HERMES_DATA": str(data_dir),
+            "DEVFLOW_ROOT": str(root_dir),
+            "DEVFLOW_HERMES_BIN": str(fake_bin),
+            "DEVFLOW_CODEX_BIN": str(fake_bin),
+        }
+        import types
+        fake_ruamel = types.ModuleType("ruamel")
+        fake_ruamel_yaml = types.ModuleType("ruamel.yaml")
+        fake_ruamel_yaml.YAML = object  # type: ignore[attr-defined]
+        fake_ruamel.yaml = fake_ruamel_yaml  # type: ignore[attr-defined]
+        mod_patch = {} if "ruamel.yaml" in sys.modules else {"ruamel": fake_ruamel, "ruamel.yaml": fake_ruamel_yaml}
+        with mock.patch.dict(os.environ, env, clear=False), mock.patch.dict(sys.modules, mod_patch):
+            spec = importlib.util.spec_from_file_location("devflow_install_under_test", KIT / "install.py")
+            assert spec and spec.loader
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                findings = mod.audit_worker_profile_skills()
+        self.assertEqual(len(findings), 1)
+        self.assertEqual((findings[0]["role"], findings[0]["skill"]), ("orchestrator", "self-learned-shortcut"))
+        self.assertTrue(
+            any("WARNING managed profile skill drift: orchestrator/self-learned-shortcut" in line for line in mod.log_lines),
+            mod.log_lines,
+        )
+        self.assertIn("WARNING managed profile skill drift: orchestrator/self-learned-shortcut", buf.getvalue())
+
 
 class ShipContractLintTests(unittest.TestCase):
     def setUp(self) -> None:
