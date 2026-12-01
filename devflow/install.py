@@ -184,10 +184,59 @@ def write_profile_yaml(home: Path, spec: dict) -> None:
         yaml.dump(data, fh)
 
 
-def config_set(home: Path, key: str, value: str) -> None:
-    sh([HERMES, "config", "set", key, value], home=home)
+def _parse_config_value(value: str):
+    """Decode roles.json CLI-style strings into native YAML values."""
+    try:
+        return json.loads(value)
+    except ValueError:
+        pass
+    s = value.strip()
+    if s.startswith("[") and s.endswith("]"):
+        inner = s[1:-1].strip()
+        if not inner:
+            return []
+        return [item.strip().strip("'\"") for item in inner.split(",") if item.strip()]
+    return value
 
 
+def _apply_config_updates(home: Path, updates: dict[str, str], unsets: list[str]) -> None:
+    """Atomically apply dotted config.yaml updates/unsets without invoking `hermes config` CLI
+    (which bootstraps logs/, backups/config/, cache/scratch/.last_prune, .env.lock outside rollout scope)."""
+    if not updates and not unsets:
+        return
+    path = home / "config.yaml"
+    yaml = YAML()
+    yaml.width = 4096
+    cfg = (yaml.load(path.read_text()) if path.exists() else None) or {}
+    for key, raw_val in updates.items():
+        parts = key.split(".")
+        node = cfg
+        for part in parts[:-1]:
+            nxt = node.get(part)
+            if not isinstance(nxt, dict):
+                nxt = {}
+                node[part] = nxt
+            node = nxt
+        node[parts[-1]] = _parse_config_value(raw_val)
+    for key in unsets:
+        parts = key.split(".")
+        node = cfg
+        for part in parts[:-1]:
+            if not isinstance(node, dict) or part not in node:
+                node = None
+                break
+            node = node[part]
+        if isinstance(node, dict):
+            node.pop(parts[-1], None)
+    with tempfile.NamedTemporaryFile(mode="w", dir=home, delete=False) as tmp:
+        replacement = Path(tmp.name)
+        try:
+            yaml.dump(cfg, tmp)
+            tmp.flush()
+            replacement.replace(path)
+        finally:
+            replacement.unlink(missing_ok=True)
+    path.chmod(0o600)
 MISSING = object()
 
 
@@ -206,12 +255,8 @@ def config_value(cfg: dict, key: str):
 
 
 def as_yaml_value(value: str):
-    """roles.json values are CLI strings; JSON-decode them to compare with config.yaml."""
-    try:
-        return json.loads(value)
-    except ValueError:
-        return value
-
+    """roles.json values are CLI strings; decode them to compare with config.yaml."""
+    return _parse_config_value(value)
 
 def enabled_plugins(cfg: dict) -> list[str]:
     return [str(x) for x in ((cfg.get("plugins") or {}).get("enabled") or [])]
@@ -349,15 +394,11 @@ def configure_role(role: str, spec: dict, mp: dict[str, Path], pstack: list[str]
         }])
     if role == "developer":
         settings["model.codex_bin"] = str(ROOT / "bin" / "codex-developer")
-    # Each `hermes config` call costs ~3 s of CLI startup; only call it for keys that differ.
-    # UPPER_SNAKE keys live in .env, not config.yaml, so they are always re-set.
+    # Apply config.yaml changes directly so rollout does not trigger Hermes CLI bootstrap side effects
+    # (logs/, backups/config/, cache/scratch/.last_prune, .env.lock) outside kit-rollout's write scope.
     changed = [k for k, v in settings.items() if config_value(cfg, k) != as_yaml_value(v)]
-    for key in changed:
-        config_set(home, key, settings[key])
     unset = [k for k in [*ROLES["kanban_unset"], *spec.get("unset", [])] if config_value(cfg, k) is not MISSING]
-    for key in unset:
-        sh([HERMES, "config", "unset", key], home=home)
-
+    _apply_config_updates(home, {k: settings[k] for k in changed}, unset)
     login = logins[spec["gh"]]
     env = {
         "GH_CONFIG_DIR": trust.gh_dir(ROLES, spec["gh"]),
