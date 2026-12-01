@@ -159,6 +159,76 @@ class WorkerCuratorAndManagedProfileSkillsTests(unittest.TestCase):
         )
         self.assertIn("WARNING managed profile skill drift: orchestrator/self-learned-shortcut", buf.getvalue())
 
+    def test_install_apply_config_updates_writes_native_yaml_without_invoking_hermes_cli(self) -> None:
+        import importlib.util
+        import types
+        from unittest import mock
+
+        tmp = Path(tempfile.mkdtemp(prefix="devflow-install-cfg-"))
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        data_dir = tmp / "data"
+        root_dir = tmp / "root"
+        root_dir.mkdir(parents=True)
+        data_dir.mkdir(parents=True)
+        shutil.copy(KIT / "roles.json", root_dir / "roles.json")
+
+        fake_bin = tmp / "fake-bin"
+        fake_bin.write_text("#!/bin/sh\necho 'CLI SHOULD NOT RUN' >&2; exit 99\n", encoding="utf-8")
+        fake_bin.chmod(0o755)
+
+        # Minimal in-memory YAML stub when ruamel.yaml is not installed in the host interpreter.
+        class _FakeYAML:
+            def __init__(self, typ=None):
+                self.width = 80
+            def load(self, text):
+                return json.loads(text) if text.strip() else {}
+            def dump(self, data, fh):
+                json.dump(data, fh)
+
+        fake_ruamel = types.ModuleType("ruamel")
+        fake_ruamel_yaml = types.ModuleType("ruamel.yaml")
+        fake_ruamel_yaml.YAML = _FakeYAML  # type: ignore[attr-defined]
+        fake_ruamel.yaml = fake_ruamel_yaml  # type: ignore[attr-defined]
+
+        env = {
+            "DEVFLOW_HERMES_DATA": str(data_dir),
+            "DEVFLOW_ROOT": str(root_dir),
+            "DEVFLOW_HERMES_BIN": str(fake_bin),
+            "DEVFLOW_CODEX_BIN": str(fake_bin),
+        }
+        with mock.patch.dict(os.environ, env, clear=False), mock.patch.dict(
+            sys.modules, {"ruamel": fake_ruamel, "ruamel.yaml": fake_ruamel_yaml}
+        ):
+            spec = importlib.util.spec_from_file_location("devflow_install_cfg_test", KIT / "install.py")
+            assert spec and spec.loader
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+
+            home = data_dir / "profiles" / "orchestrator"
+            home.mkdir(parents=True)
+            (home / "config.yaml").write_text(json.dumps({"kanban": {"dispatch_profiles": ["x"]}}), encoding="utf-8")
+
+            mod._apply_config_updates(
+                home,
+                {
+                    "curator.enabled": "false",
+                    "agent.max_turns": "150",
+                    "platform_toolsets.cli": "[hermes-cli, kanban, kanban_query]",
+                    "skills.auto_load": '["devflow", "devflow-orchestrate"]',
+                },
+                ["kanban.dispatch_profiles"],
+            )
+
+        # Verify only config.yaml was written (no logs/, backups/, cache/, .env.lock side effects).
+        self.assertEqual(sorted(p.name for p in home.iterdir()), ["config.yaml"])
+        written = json.loads((home / "config.yaml").read_text(encoding="utf-8"))
+        self.assertIs(written["curator"]["enabled"], False)
+        self.assertEqual(written["agent"]["max_turns"], 150)
+        self.assertEqual(written["platform_toolsets"]["cli"], ["hermes-cli", "kanban", "kanban_query"])
+        self.assertEqual(written["skills"]["auto_load"], ["devflow", "devflow-orchestrate"])
+        self.assertNotIn("dispatch_profiles", written["kanban"])
+
+
 
 class ShipContractLintTests(unittest.TestCase):
     def setUp(self) -> None:
