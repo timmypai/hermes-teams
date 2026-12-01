@@ -206,6 +206,94 @@ class RolloutFilesystemTests(unittest.TestCase):
                 self.assertEqual(data.extractfile("bin/devflow").read(), b"committed CLI\n")
             self.assertEqual(digest, hashlib.sha256(b"committed CLI\n").hexdigest())
 
+    def test_init_staging_uses_sibling_dir_never_mounts_parent_and_copies_into_precreated_dir(self):
+        with tempfile.TemporaryDirectory() as directory:
+            parent = Path(directory)
+            live = parent / "data"
+            live.mkdir(mode=0o700)
+            (live / ".hidden").write_text("secret")
+            (live / "sub").mkdir(mode=0o750)
+            (live / "sub" / "file").write_text("payload")
+            os.utime(live, (1700000000, 1700000000))
+
+            deployment = rollout.Rollout(SimpleNamespace(data=live), "a" * 40, "b" * 64)
+            deployment._init_staging()
+
+            # Sibling staging directory shares parent with live data (enables same-parent renameat2).
+            self.assertEqual(deployment.staged.parent, live.parent)
+            self.assertTrue(deployment.staged.is_dir())
+            # Never mount self.parent into any helper container; live data is read-only only.
+            for mount_set in (deployment.file_mounts, deployment.stage_mounts):
+                for host_path, _target, readonly in mount_set:
+                    self.assertNotEqual(host_path, parent, f"parent dir must not be mounted: {mount_set}")
+                    if host_path == live:
+                        self.assertTrue(readonly, f"live data must stay read-only: {mount_set}")
+
+            # Copy into pre-created sibling staging directory preserves root mode, mtime, and contents.
+            progress = deployment.workspace / ".data.copy-phase"
+            before = rollout.copy_data(live, deployment.staged, 1024, 60, progress_path=progress)
+            self.assertEqual(rollout.fingerprint(deployment.staged), before)
+            self.assertTrue(progress.is_file())
+            self.assertEqual((deployment.staged / ".hidden").read_text(), "secret")
+            self.assertEqual((deployment.staged / "sub" / "file").read_text(), "payload")
+            # Non-empty pre-created destination must be rejected.
+            with self.assertRaisesRegex(rollout.RolloutError, "not empty"):
+                rollout.copy_data(live, deployment.staged, 1024, 60, progress_path=progress)
+
+            # Cleanup on failure discards staged contents (keeping mountpoint contract), removes staged & workspace.
+            deployment.armed = False
+            deployment.succeeded = False
+            deployment.fs_budget = rollout.FilesystemBudget(archive=60, verify=60)
+            discard_calls = []
+            def fake_files(op, *args, mounts=None, timeout=30):
+                discard_calls.append((op, args, mounts))
+                return rollout.child_operation([op, str(deployment.staged)])
+            deployment.files = fake_files
+            deployment.cleanup()
+            self.assertEqual(len(discard_calls), 1)
+            self.assertEqual(discard_calls[0][0], "--fs-discard")
+            self.assertEqual(discard_calls[0][2], ((deployment.staged, "/kit-staged", False),))
+            self.assertFalse(deployment.staged.exists())
+            self.assertFalse(deployment.workspace.exists())
+            self.assertTrue(live.is_dir())
+
+    def test_recover_before_start_verifies_staged_mount_and_restores_original_tree(self):
+        with tempfile.TemporaryDirectory() as directory:
+            parent = Path(directory)
+            live = parent / "data"
+            live.mkdir()
+            (live / "state").write_text("knownhealthy")
+            deployment = rollout.Rollout(SimpleNamespace(data=live, container="c"), "a" * 40, "b" * 64)
+            deployment._init_staging()
+            (deployment.staged / "state").write_text("candidate")
+            deployment.old_inode = live.stat().st_ino
+            deployment.candidate_inode = deployment.staged.stat().st_ino
+            deployment.old_fingerprint = rollout.fingerprint(live)
+            deployment.controller_id = "cid"
+            deployment.armed = deployment.maintenance_started = True
+            deployment.start_attempted = False
+            deployment.fs_budget = rollout.FilesystemBudget(archive=60, verify=60)
+
+            # Exchange into candidate state (before start_attempted).
+            rollout.atomic_exchange(live, deployment.staged)
+            self.assertEqual((live / "state").read_text(), "candidate")
+
+            calls = []
+            deployment.inspect = lambda cid: {"running": False}
+            deployment.docker = lambda step, *args, timeout=30: calls.append((step, args))
+            deployment.wait_health = lambda: calls.append(("wait_health", ()))
+            deployment.readback = lambda inode, sha: calls.append(("readback", (inode, sha)))
+            def fake_files(op, *args, mounts=None, timeout=30):
+                calls.append((op, args, mounts))
+                self.assertEqual(mounts, ((deployment.staged, "/kit-staged", True),))
+                return rollout.fingerprint(deployment.staged)
+            deployment.files = fake_files
+
+            deployment.recover()
+            self.assertEqual(live.stat().st_ino, deployment.old_inode)
+            self.assertEqual((live / "state").read_text(), "knownhealthy")
+            self.assertFalse(deployment.armed)
+            self.assertTrue(any(c[0] == "--fs-fingerprint" for c in calls))
     @staticmethod
     def make_archive(path, member):
         with tarfile.open(path, "w") as archive:
