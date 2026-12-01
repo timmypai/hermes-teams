@@ -45,7 +45,7 @@ metadata:
      - `0`：沒有疑慮或 advisor 已回 `ok`，`devflow-judgment` 已是 success。
      - 對已判出的疑慮依 `wait` 處理。自己確認成立就退件；Decisions 無法使用或未答則回報未判定、停止核准，不交另一模型補判。
        - `dependency`：`kanban_link(parent_id="<輸出的 advisor>", child_id="<本卡>")`，再 `kanban_block(kind="dependency", reason="devflow check pr：等 advisor 判斷 PR #N")`。
-       - `retry`：tick 還沒建 `[ADV]`。`kanban_heartbeat`，依 `roles.json` `policy.advisor_retry_seconds`/`advisor_max_retries`（預設每 30 秒、最多 6 次）重跑；仍是 `retry` 才 `kanban_block(kind="needs_input", reason=...)`。
+       - `retry`：tick 還沒建 `[ADV]`。`kanban_heartbeat`，依 `roles.json` `policy` 有限重試（每 30 秒、最多 6 次）；仍是 `retry` 才 `kanban_block(kind="needs_input", reason=...)`。
      - `4`：`deterministic_fail` 或 advisor `revise` → 引用具體 `findings`／理由退件。
      - `1`：依錯誤處理。PR 在判斷期間被修改就重跑；帳號驗證失敗或 reviewer 是作者就停止，不換帳號放行。
   - 若輸出 `review_loop.tripped` 為 `true`（退件輪數已達 `max_review_rounds` 上限）：在退件理由標註「已達 review 往復熔斷上限，請 orchestrator／architect 先重檢根因或向使用者定錨」，不再做無止盡修修補補。

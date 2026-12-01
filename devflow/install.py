@@ -45,7 +45,7 @@ ROOT = _site_path("DEVFLOW_ROOT")
 _KIT_DIR = Path(__file__).resolve().parent
 if str(_KIT_DIR) not in sys.path:
     sys.path.insert(0, str(_KIT_DIR))
-from lib import lint_engine, policy, trust, vendor as vendor_lib  # noqa: E402
+from lib import lint_engine, policy, prompt_audit, trust, vendor as vendor_lib  # noqa: E402
 
 ROLES = policy.load_roles(ROOT)
 VENDOR = ROOT / "vendor" / "mattpocock-skills"
@@ -148,6 +148,14 @@ def retire_obsolete_skills() -> None:
     for snap in (home / ".skills_prompt_snapshot.json" for home in homes):
         if snap.exists():
             snap.unlink()
+
+
+def audit_worker_profile_skills() -> list[dict[str, str]]:
+    """Report agent/curator-created or mutated skills left in managed worker profiles."""
+    findings = prompt_audit.audit_managed_profile_skills(DATA / "profiles", ROLES)
+    for item in findings:
+        log(f"WARNING managed profile skill drift: {item['role']}/{item['skill']} ({item['path']}): {item['detail']}")
+    return findings
 
 
 # --- per-profile ----------------------------------------------------------------
@@ -437,6 +445,7 @@ def main() -> None:
     pstack = pstack_names()
     persona = base_persona()
     retire_obsolete_skills()
+    audit_worker_profile_skills()
     for role, spec in ROLES["roles"].items():
         configure_role(role, spec, mp, pstack, persona, logins, profiles[role])
     retire_obsolete_cron()

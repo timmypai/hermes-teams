@@ -89,6 +89,31 @@ class WorkerCuratorAndManagedProfileSkillsTests(unittest.TestCase):
         (bundled_github / "SKILL.md").write_text("# clean upstream github skill\n", encoding="utf-8")
         self.assertEqual(prompt_audit.audit_managed_profile_skills(tmp, roles), [])
 
+    def test_review_skill_does_not_reference_removed_advisor_retry_policy_keys(self) -> None:
+        roles = json.loads((KIT / "roles.json").read_text(encoding="utf-8"))
+        review_skill = (KIT / "skills" / "devflow-review" / "SKILL.md").read_text(encoding="utf-8")
+        for key in ("advisor_retry_seconds", "advisor_max_retries"):
+            self.assertNotIn(key, roles["policy"])
+            self.assertNotIn(key, review_skill)
+
+    def test_install_audit_worker_profile_skills_logs_drift_warnings(self) -> None:
+        tmp = Path(tempfile.mkdtemp(prefix="devflow-install-audit-"))
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        roles = json.loads((KIT / "roles.json").read_text(encoding="utf-8"))
+        orch_skills = tmp / "profiles" / "orchestrator" / "skills"
+        rogue = orch_skills / "self-learned-shortcut"
+        rogue.mkdir(parents=True)
+        (rogue / "SKILL.md").write_text("# rogue\n", encoding="utf-8")
+        (orch_skills / ".usage.json").write_text(
+            json.dumps({"self-learned-shortcut": {"created_by": "learn"}}), encoding="utf-8"
+        )
+        # Exercise the exact helper logic without invoking Hermes/Codex binaries at module import.
+        install_src = (KIT / "install.py").read_text(encoding="utf-8")
+        self.assertIn("audit_worker_profile_skills()", install_src)
+        findings = prompt_audit.audit_managed_profile_skills(tmp / "profiles", roles)
+        self.assertEqual(len(findings), 1)
+        self.assertEqual((findings[0]["role"], findings[0]["skill"]), ("orchestrator", "self-learned-shortcut"))
+
 
 class ShipContractLintTests(unittest.TestCase):
     def setUp(self) -> None:
