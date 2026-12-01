@@ -39,7 +39,7 @@ jobs:
     needs: source
     runs-on: "${{ format('devflow-kit-deploy-{0}', github.run_id) }}"
     environment: ${{ vars.DEVFLOW_KIT_DEPLOY_ENVIRONMENT }}
-    timeout-minutes: 85
+    timeout-minutes: 150
     permissions:
       contents: read
       id-token: write

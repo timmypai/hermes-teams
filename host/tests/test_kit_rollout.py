@@ -22,6 +22,14 @@ SPEC.loader.exec_module(rollout)
 
 
 class RolloutFilesystemTests(unittest.TestCase):
+    def test_copy_budget_reserves_time_for_both_fingerprints_and_walks(self):
+        site = {"KIT_ARCHIVE_COPY_SECONDS": "1800", "KIT_TREE_VERIFY_SECONDS": "900"}
+        self.assertEqual(rollout.FilesystemBudget.load(site).copy_stage, 3720)
+        with self.assertRaisesRegex(rollout.RolloutError, "exceeds 90 minutes"):
+            rollout.FilesystemBudget.load(site | {"KIT_ARCHIVE_COPY_SECONDS": "3600"})
+        with self.assertRaisesRegex(rollout.RolloutError, "KIT_TREE_VERIFY_SECONDS"):
+            rollout.FilesystemBudget.load({"KIT_ARCHIVE_COPY_SECONDS": "1800"})
+
     def test_copy_diagnostic_distinguishes_timeout_and_exit_without_tool_output(self):
         commands = (
             ("import time; time.sleep(5)", 0.1, "timeout"),
@@ -98,7 +106,7 @@ class RolloutFilesystemTests(unittest.TestCase):
             os.link(cli, live / "hardlink")
             original = live.stat().st_ino
 
-            digest = rollout.copy_data(live, stage / "candidate", 0)
+            digest = rollout.copy_data(live, stage / "candidate", 0, 5)
             candidate = stage / "candidate"
             self.assertEqual(digest, rollout.fingerprint(candidate))
             self.assertEqual((candidate / "shortcut").readlink(), Path("bin/devflow"))
@@ -126,7 +134,7 @@ class RolloutFilesystemTests(unittest.TestCase):
             (live / "state").write_text("kept")
             endpoint.bind(str(live / "controller.sock"))
             prior = rollout.fingerprint(live)
-            self.assertEqual(rollout.copy_data(live, candidate, 0), prior)
+            self.assertEqual(rollout.copy_data(live, candidate, 0, 5), prior)
             self.assertEqual((candidate / "state").read_text(), "kept")
             self.assertFalse((candidate / "controller.sock").exists())
             self.assertEqual(rollout.fingerprint(live), prior)
