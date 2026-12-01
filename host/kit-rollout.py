@@ -795,7 +795,7 @@ class Rollout:
     def perform(self):
         self.preflight()
         self.workspace = Path(tempfile.mkdtemp(prefix=".kit-rollout-", dir=self.parent))
-        self.staged = self.workspace / "data"
+        self.staged = self.parent / (f".{self.data.name}.kit-staged-" + self.workspace.name.removeprefix(".kit-rollout-"))
         self.network = "kit-install-" + self.workspace.name.removeprefix(".kit-rollout-")
         first = self.workspace / "probe1"
         second = self.workspace / "probe2"
@@ -805,8 +805,9 @@ class Rollout:
         first.rmdir()
         second.rmdir()
         archive, cli_sha = fetch_source(self.settings, self.source, self.workspace)
-        self.file_mounts = ((self.data, DATA, True), (self.workspace, "/kit-stage", False))
-        stage_mount = ((self.workspace, "/kit-stage", False),)
+        self.file_mounts = ((self.data, DATA, True), (self.parent, "/kit-parent", False), (self.workspace, "/kit-stage", False))
+        stage_mount = ((self.parent, "/kit-parent", False), (self.workspace, "/kit-stage", False))
+        staged_in_container = f"/kit-parent/{self.staged.name}"
         self.files("--fs-plan", DATA, "/kit-stage", str(archive.stat().st_size), str(self.old_inode),
                    self.settings.config, self.path, timeout=self.fs_budget.verify)
         try:
@@ -821,12 +822,12 @@ class Rollout:
             self.wait_port_down()
             copy_started = time.monotonic()
             try:
-                self.old_fingerprint = self.files("--fs-copy", DATA, "/kit-stage/data", str(archive.stat().st_size),
+                self.old_fingerprint = self.files("--fs-copy", DATA, staged_in_container, str(archive.stat().st_size),
                                                    self.previous, str(self.fs_budget.archive),
                                                    timeout=self.fs_budget.copy_stage)
             except RolloutError:
                 try:
-                    with (self.workspace / ".data.copy-phase").open("rb") as progress:
+                    with (self.parent / f".{self.staged.name}.copy-phase").open("rb") as progress:
                         stage = progress.read(96)
                 except OSError:
                     stage = b""
@@ -835,11 +836,11 @@ class Rollout:
                 raise
             self.candidate_inode = self.staged.stat().st_ino
             self.journal(cli_sha)
-            self.files("--fs-kit", "/kit-stage/data", "/kit-stage/source.tar",
+            self.files("--fs-kit", staged_in_container, "/kit-stage/source.tar",
                        str(self.settings.config_in_kit or ""), str(self.uid), str(self.gid), self.source,
                        mounts=stage_mount, timeout=LONG)
             stamp = time.strftime("%Y%m%dT%H%M%S", time.gmtime())
-            scope = self.files("--fs-scope-plan", "/kit-stage/data", stamp, self.settings.config.relative_to(DATA),
+            scope = self.files("--fs-scope-plan", staged_in_container, stamp, self.settings.config.relative_to(DATA),
                                mounts=stage_mount, timeout=self.fs_budget.verify)
             (self.workspace / "install-scope.json").write_text(json.dumps(scope), encoding="utf-8")
             env = ["-i", f"PATH={self.path}", f"HOME={self.home}", f"HERMES_HOME={DATA}",
@@ -850,7 +851,7 @@ class Rollout:
                 env.append(f"DEVFLOW_CONFIG={self.settings.config}")
             self.sidecar("run real SDK installer", *env, self.settings.python, DATA / KIT / "install.py",
                          mounts=((self.staged, DATA, False),), installer=True, timeout=LONG)
-            self.files("--fs-scope-verify", "/kit-stage/data", "/kit-stage/install-scope.json",
+            self.files("--fs-scope-verify", staged_in_container, "/kit-stage/install-scope.json",
                        mounts=stage_mount, timeout=self.fs_budget.verify)
         finally:
             network = self.docker("verify isolated installer bridge", "network", "ls", "--quiet",
@@ -863,14 +864,13 @@ class Rollout:
                 "controller did not stay quiescent on its original data")
         require(self.files("--fs-fingerprint", DATA, timeout=self.fs_budget.verify) == self.old_fingerprint,
                 "knownhealthy data changed during maintenance")
-        readback = self.files("--fs-readback", "/kit-stage/data", mounts=stage_mount)
+        readback = self.files("--fs-readback", staged_in_container, mounts=stage_mount)
         require(readback["inode"] == self.candidate_inode and readback["sha"] == cli_sha and readback["source"] == self.source,
                 "staged installed kit does not match authorized source")
         check_default_tip(self.settings, self.source, self.workspace / "empty")
-        sync_dir(self.workspace, filesystem=True)
+        sync_dir(self.parent, filesystem=True)
         atomic_exchange(self.data, self.staged)
         sync_dir(self.parent)
-        sync_dir(self.workspace)
         require(self.data.stat().st_ino == self.candidate_inode and self.staged.stat().st_ino == self.old_inode,
                 "atomic exchange did not retain the original tree")
         # Docker start can succeed even if its API call errors or times out.
@@ -898,12 +898,12 @@ class Rollout:
             if self.inspect(self.controller_id)["running"]:
                 self.stop()
             if self.old_fingerprint:
-                require(self.files("--fs-fingerprint", "/kit-stage/data",
+                require(self.files("--fs-fingerprint", f"/kit-parent/{self.staged.name}",
+                                   mounts=((self.parent, "/kit-parent", True),),
                                    timeout=self.fs_budget.verify) == self.old_fingerprint,
                         "retained original data no longer matches knownhealthy fingerprint")
             atomic_exchange(self.data, self.staged)
             sync_dir(self.parent)
-            sync_dir(self.workspace)
         require(self.data.lstat().st_ino == self.old_inode, "cannot locate original controller data")
         if not self.inspect(self.controller_id)["running"]:
             self.docker("restart original controller", "start", self.controller_id, timeout=60)
@@ -914,20 +914,12 @@ class Rollout:
     def cleanup(self):
         if self.workspace is None or self.armed:
             return
+        (self.parent / f".{self.staged.name}.copy-phase").unlink(missing_ok=True)
         if not self.succeeded and self.staged.exists():
-            self.files("--fs-discard", "/kit-stage/data", mounts=((self.workspace, "/kit-stage", False),),
+            self.files("--fs-discard", f"/kit-parent/{self.staged.name}",
+                       mounts=((self.parent, "/kit-parent", False),),
                        timeout=self.fs_budget.verify)
-        if self.succeeded:
-            for item in self.workspace.iterdir():
-                if item == self.staged:
-                    continue
-                if item.is_dir():
-                    shutil.rmtree(item)
-                else:
-                    item.unlink()
-        else:
-            shutil.rmtree(self.workspace)
-
+        shutil.rmtree(self.workspace)
     def run(self):
         self.fs_budget = FilesystemBudget.load(os.environ)
         lock = self.parent / f".{self.data.name}.kit-rollout.lock"

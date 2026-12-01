@@ -206,6 +206,23 @@ class RolloutFilesystemTests(unittest.TestCase):
                 self.assertEqual(data.extractfile("bin/devflow").read(), b"committed CLI\n")
             self.assertEqual(digest, hashlib.sha256(b"committed CLI\n").hexdigest())
 
+    def test_staged_tree_uses_same_parent_directory_as_live_data(self):
+        with tempfile.TemporaryDirectory() as directory:
+            parent = Path(directory)
+            live = parent / "data"
+            live.mkdir()
+            deployment = rollout.Rollout(SimpleNamespace(data=live), "a" * 40, "b" * 64)
+            ws = Path(tempfile.mkdtemp(prefix=".kit-rollout-", dir=deployment.parent))
+            staged = deployment.parent / (f".{deployment.data.name}.kit-staged-" + ws.name.removeprefix(".kit-rollout-"))
+            self.assertEqual(staged.parent, live.parent)
+            # Verify atomic_exchange works between sibling paths in the same parent.
+            staged.mkdir()
+            (live / "v").write_text("old")
+            (staged / "v").write_text("new")
+            rollout.atomic_exchange(live, staged)
+            self.assertEqual((live / "v").read_text(), "new")
+            self.assertEqual((staged / "v").read_text(), "old")
+
     @staticmethod
     def make_archive(path, member):
         with tarfile.open(path, "w") as archive:
