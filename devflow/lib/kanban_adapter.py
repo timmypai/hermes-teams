@@ -410,3 +410,171 @@ def hold_task_dependency(
         print(f"devflow: dependency hold failed: {err}", file=sys.stderr)
         return False, True
     return changed == 1, False
+
+
+def list_stale_project_tasks(
+    boards_dir: Path,
+    board: str,
+    *,
+    target_path: str,
+    target_project_id: str,
+    legacy_paths: list[str] | tuple[str, ...] | set[str] = (),
+    archived_project_ids: list[str] | tuple[str, ...] | set[str] = (),
+) -> list[dict]:
+    """Return planned migrations for open tasks on `board` referencing known legacy pre-bind paths
+    or archived/superseded project IDs.
+
+    Fail-closed: tasks whose `workspace_path` points to a genuinely unrelated external directory
+    (neither `target_path` nor any known `legacy_paths`) are never included.
+    """
+    db = boards_dir / board / "kanban.db"
+    if not db.is_file() or not target_path:
+        return []
+    target_res = Path(target_path).resolve()
+    legacy_res: list[Path] = []
+    for raw in legacy_paths:
+        if not raw:
+            continue
+        rp = Path(raw).resolve()
+        if rp != target_res and rp not in legacy_res:
+            legacy_res.append(rp)
+    archived_pids = {str(p).strip() for p in archived_project_ids if p and str(p).strip() != target_project_id}
+
+    try:
+        with closing(sqlite3.connect(f"file:{db}?mode=ro", uri=True)) as conn:
+            conn.row_factory = sqlite3.Row
+            tables = {r["name"] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            if "tasks" not in tables:
+                return []
+            cols = {r["name"] for r in conn.execute("PRAGMA table_info(tasks)")}
+            if not {"id", "status"}.issubset(cols):
+                return []
+            has_wk = "workspace_kind" in cols
+            has_wp = "workspace_path" in cols
+            has_pid = "project_id" in cols
+            if not has_wp and not has_pid:
+                return []
+            sel = ["id", "status"]
+            if has_wk:
+                sel.append("workspace_kind")
+            if has_wp:
+                sel.append("workspace_path")
+            if has_pid:
+                sel.append("project_id")
+            rows = conn.execute(
+                f"SELECT {', '.join(sel)} FROM tasks WHERE status NOT IN ('done', 'archived') ORDER BY id ASC"
+            ).fetchall()
+    except sqlite3.Error:
+        return []
+
+    planned: list[dict] = []
+    for row in rows:
+        tid = row["id"]
+        ws_kind = str((row["workspace_kind"] if has_wk else None) or "scratch").strip() or "scratch"
+        ws_path = str((row["workspace_path"] if has_wp else None) or "").strip()
+        cur_pid = str((row["project_id"] if has_pid else None) or "").strip()
+
+        new_ws_path: str | None = None
+        if has_wp and ws_kind != "scratch" and ws_path:
+            wp = Path(ws_path).resolve()
+            if wp != target_res and target_res not in wp.parents:
+                matched_lp = next((lp for lp in legacy_res if wp == lp or lp in wp.parents), None)
+                if matched_lp is None:
+                    # Genuinely unrelated external workspace path: fail closed, never auto-migrate.
+                    continue
+                new_ws_path = str(target_res) if wp == matched_lp else str(target_res / wp.relative_to(matched_lp))
+
+        new_pid: str | None = None
+        if has_pid and target_project_id:
+            if new_ws_path is not None and cur_pid != target_project_id:
+                new_pid = target_project_id
+            elif cur_pid in archived_pids:
+                new_pid = target_project_id
+
+        if new_ws_path is not None or new_pid is not None:
+            planned.append({
+                "id": tid,
+                "old_workspace_path": ws_path or None,
+                "new_workspace_path": new_ws_path,
+                "old_project_id": cur_pid or None,
+                "new_project_id": new_pid,
+            })
+    return planned
+
+
+def migrate_open_tasks(
+    run_fn: Callable,
+    hermes_py: str,
+    boards_dir: Path,
+    board: str,
+    migrations: list[dict],
+    *,
+    reason: str = "repo_bind",
+) -> list[str]:
+    """Atomically migrate open tasks' `workspace_path` / `project_id` via Hermes' own writer
+    and record a `workspace_migrated` audit event for each updated task. Fails closed."""
+    if not migrations:
+        return []
+    db = boards_dir / board / "kanban.db"
+    if not db.is_file():
+        raise RuntimeError(f"Hermes writer for {board}: board database unavailable")
+    code = (
+        "import json, sys\n"
+        "from pathlib import Path\n"
+        "from hermes_cli import kanban_db_connect as k, kanban_db as kb\n"
+        "c = k.connect(Path(sys.argv[1]))\n"
+        "try:\n"
+        "    items = json.loads(sys.argv[2])\n"
+        "    reason = sys.argv[3]\n"
+        "    t_cols = {r[1] for r in c.execute('PRAGMA table_info(tasks)')}\n"
+        "    migrated = []\n"
+        "    with kb.write_txn(c):\n"
+        "        for m in items:\n"
+        "            tid = m['id']\n"
+        "            sets, params = [], []\n"
+        "            where, wparams = ['id = ?', \"status NOT IN ('done', 'archived')\"], [tid]\n"
+        "            if m.get('new_workspace_path') is not None and 'workspace_path' in t_cols:\n"
+        "                sets.append('workspace_path = ?')\n"
+        "                params.append(m['new_workspace_path'])\n"
+        "                where.append(\"COALESCE(workspace_path, '') = ?\")\n"
+        "                wparams.append(m.get('old_workspace_path') or '')\n"
+        "            if m.get('new_project_id') is not None and 'project_id' in t_cols:\n"
+        "                sets.append('project_id = ?')\n"
+        "                params.append(m['new_project_id'])\n"
+        "                where.append(\"COALESCE(project_id, '') = ?\")\n"
+        "                wparams.append(m.get('old_project_id') or '')\n"
+        "            if not sets:\n"
+        "                continue\n"
+        "            cur = c.execute(\n"
+        "                f\"UPDATE tasks SET {', '.join(sets)} WHERE {' AND '.join(where)}\",\n"
+        "                (*params, *wparams),\n"
+        "            )\n"
+        "            if cur.rowcount == 1:\n"
+        "                payload = {'reason': reason}\n"
+        "                if m.get('new_workspace_path') is not None:\n"
+        "                    payload['from_workspace_path'] = m.get('old_workspace_path')\n"
+        "                    payload['to_workspace_path'] = m['new_workspace_path']\n"
+        "                if m.get('new_project_id') is not None:\n"
+        "                    payload['from_project_id'] = m.get('old_project_id')\n"
+        "                    payload['to_project_id'] = m['new_project_id']\n"
+        "                kb._append_event(c, tid, 'workspace_migrated', payload)\n"
+        "                migrated.append(tid)\n"
+        "    print(json.dumps(migrated))\n"
+        "finally:\n"
+        "    c.close()\n"
+    )
+    try:
+        p = run_fn([hermes_py, "-c", code, str(db), json.dumps(migrations), reason], check=False)
+    except OSError as err:
+        raise RuntimeError(f"Hermes writer for {board}: {err}") from err
+    out = p.stdout.strip()
+    if p.returncode != 0:
+        detail = (p.stderr or out).strip()[-300:] or "missing write result"
+        raise RuntimeError(f"Hermes writer for {board}: exit {p.returncode}: {detail}")
+    try:
+        result = json.loads(out)
+    except ValueError as err:
+        raise RuntimeError(f"Hermes writer for {board}: invalid write result: {out[-200:]}") from err
+    if not isinstance(result, list):
+        raise RuntimeError(f"Hermes writer for {board}: unexpected write result type")
+    return result

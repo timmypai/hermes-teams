@@ -510,6 +510,68 @@ def board_default_workdir(slug: str) -> str | None:
     return (json.loads(meta.read_text()).get("default_workdir") or None) if meta.exists() else None
 
 
+def _board_legacy_project_context(
+    slug: str,
+    target_project: dict,
+    *,
+    extra_legacy_paths: list[str] | tuple[str, ...] = (),
+) -> tuple[list[str], set[str]]:
+    """Return `(legacy_paths, archived_project_ids)` eligible for safe open-card migration on `slug`."""
+    legacy_paths: list[str] = [str(BOARDS / slug / "repo")]
+    if wd := board_default_workdir(slug):
+        legacy_paths.append(wd)
+    for p in extra_legacy_paths:
+        if p:
+            legacy_paths.append(str(p))
+    board_pid = board_project_id(slug)
+    archived_pids: set[str] = set()
+    db = DATA / "projects.db"
+    if db.exists():
+        with closing(sqlite3.connect(f"file:{db}?mode=ro", uri=True)) as c:
+            c.row_factory = sqlite3.Row
+            for r in c.execute(
+                "SELECT id, board_slug, primary_path FROM projects WHERE COALESCE(archived, 0) != 0"
+            ):
+                if r["id"]:
+                    archived_pids.add(r["id"])
+                if (r["board_slug"] == slug or (board_pid and r["id"] == board_pid)) and r["primary_path"]:
+                    legacy_paths.append(r["primary_path"])
+    target_res = Path(target_project["primary_path"]).resolve()
+    deduped: list[str] = []
+    seen: set[Path] = set()
+    for p in legacy_paths:
+        rp = Path(p).resolve()
+        if rp == target_res or rp in seen:
+            continue
+        seen.add(rp)
+        deduped.append(str(rp))
+    archived_pids.discard(target_project["id"])
+    return deduped, archived_pids
+
+
+def stale_board_card_migrations(
+    slug: str,
+    target_project: dict,
+    *,
+    extra_legacy_paths: list[str] | tuple[str, ...] = (),
+) -> list[dict]:
+    legacy_paths, archived_pids = _board_legacy_project_context(
+        slug, target_project, extra_legacy_paths=extra_legacy_paths,
+    )
+    return kanban_adapter.list_stale_project_tasks(
+        BOARDS,
+        slug,
+        target_path=str(Path(target_project["primary_path"])),
+        target_project_id=target_project["id"],
+        legacy_paths=legacy_paths,
+        archived_project_ids=archived_pids,
+    )
+
+
+def migrate_board_open_cards(slug: str, migrations: list[dict]) -> list[str]:
+    return kanban_adapter.migrate_open_tasks(run, HERMES_PY, BOARDS, slug, migrations, reason="repo_bind")
+
+
 def binding_plan(slug: str, *, target_project: str | None = None) -> tuple[dict | None, list[str], list[str]]:
     """(project, actions to take, problems). Problems mean: change nothing, a person decides."""
     e = entry(slug)
@@ -533,12 +595,14 @@ def binding_plan(slug: str, *, target_project: str | None = None) -> tuple[dict 
         if problems:
             return p, [], problems
         target_path = str(Path(p["primary_path"]))
+        stale_cards = stale_board_card_migrations(slug, p, extra_legacy_paths=[path])
         actions = [
             a for a, missing in (
                 ("align-path", path != target_path),
                 ("set-workdir", board_exists(slug) and (board_wd is None or str(Path(board_wd)) != target_path)),
                 ("bind-board", p["board_slug"] != slug),
                 ("set-board-project", board_pid != p["id"]),
+                ("migrate-open-cards", bool(stale_cards)),
             )
             if missing
         ]
@@ -569,8 +633,15 @@ def binding_plan(slug: str, *, target_project: str | None = None) -> tuple[dict 
         problems.append(f"專案 {p['slug']} 已被其他看板指向：{', '.join(others)}")
     if problems:
         return p, [], problems
-    actions = [a for a, missing in (("bind-board", p["board_slug"] != slug), ("set-board-project", board_pid != p["id"]))
-               if missing]
+    stale_cards = stale_board_card_migrations(slug, p, extra_legacy_paths=[path])
+    actions = [
+        a for a, missing in (
+            ("bind-board", p["board_slug"] != slug),
+            ("set-board-project", board_pid != p["id"]),
+            ("migrate-open-cards", bool(stale_cards)),
+        )
+        if missing
+    ]
     return p, actions, []
 
 
@@ -578,10 +649,12 @@ def bind_project(slug: str, *, target_project: str | None = None) -> dict:
     """Match or create the root-profile project for a devflow board and write both links. Idempotent.
     Never moves an existing project's primary path or steals a binding; those stop with a reason."""
     e = entry(slug)
+    pre_bind_paths = [p for p in (str(Path(e["path"])), board_default_workdir(slug)) if p]
     project, actions, problems = binding_plan(slug, target_project=target_project)
     if problems:
         die("專案綁定停止（未做任何變更）：" + "；".join(problems))
     completed: list[str] = []
+    migrated_cards: list[str] = []
     try:
         if "create" in actions:
             create_project(slug, e["repo"], str(Path(e["path"])))
@@ -606,6 +679,10 @@ def bind_project(slug: str, *, target_project: str | None = None) -> dict:
         if "set-board-project" in actions:
             set_board_project(slug, project["id"])
             completed.append("set-board-project")
+        if "migrate-open-cards" in actions:
+            migrations = stale_board_card_migrations(slug, project, extra_legacy_paths=pre_bind_paths)
+            migrated_cards = migrate_board_open_cards(slug, migrations)
+            completed.append("migrate-open-cards")
     except SystemExit:
         raise
     except Exception as err:
@@ -618,7 +695,7 @@ def bind_project(slug: str, *, target_project: str | None = None) -> dict:
     if left or problems:
         die(f"綁定寫入後驗證失敗：已完成 {completed}，未完成 {left}，問題 {problems}")
     return {"id": project["id"], "slug": project["slug"], "primary_path": project["primary_path"],
-            "actions": actions, "completed": completed}
+            "actions": actions, "completed": completed, "migrated_cards": migrated_cards}
 
 
 def cmd_repo_bind(a) -> None:
@@ -2120,14 +2197,187 @@ def _card_executor_problems(
     return errs
 
 
-def plan_rules(board: str, epic: str, cards: dict[str, dict]) -> list[str]:
+PLAN_RULE_OWNERS = frozenset({"orchestrator", "operator"})
+PLAN_RULE_REPAIR_MODES = frozenset({"adj", "operator_escalate"})
+
+# Declarative registry covering every deterministic finding emitted by `plan_rule_findings` / `plan_rules`.
+# Rules with `immutable_metadata=True` (e.g. `outside_project`, where `workspace_path` on an existing
+# card cannot be edited by orchestrator via Kanban tools) MUST use `owner="operator"` and
+# `repair_mode="operator_escalate"` so tick escalates directly to `needs_input` instead of spawning
+# an unactionable `[ADJ] 計畫規則修正 <epic>`.
+PLAN_RULE_REGISTRY: dict[str, dict] = {
+    "epic_auth_error": {
+        "code": "epic_auth_error", "owner": "orchestrator", "repair_mode": "adj",
+        "immutable_metadata": False, "matcher": None,
+    },
+    "epic_pipeline_invalid": {
+        "code": "epic_pipeline_invalid", "owner": "orchestrator", "repair_mode": "adj",
+        "immutable_metadata": False, "matcher": None,
+    },
+    "epic_missing_acs": {
+        "code": "epic_missing_acs", "owner": "orchestrator", "repair_mode": "adj",
+        "immutable_metadata": False, "matcher": re.compile(r"^[^:]+:\s*EPIC 沒有編號驗收條件"),
+    },
+    "epic_ac_spec_problem": {
+        "code": "epic_ac_spec_problem", "owner": "orchestrator", "repair_mode": "adj",
+        "immutable_metadata": False, "matcher": None,
+    },
+    "epic_clause_problem": {
+        "code": "epic_clause_problem", "owner": "orchestrator", "repair_mode": "adj",
+        "immutable_metadata": False, "matcher": None,
+    },
+    "manual_ac_advisory": {
+        "code": "manual_ac_advisory", "owner": "orchestrator", "repair_mode": "adj",
+        "immutable_metadata": False, "matcher": re.compile(r"^[^:]+:\s*AC-\d+\s+標為 \[manual\]"),
+    },
+    "epic_card_cap": {
+        "code": "epic_card_cap", "owner": "orchestrator", "repair_mode": "adj",
+        "immutable_metadata": False, "matcher": None,
+    },
+    "unknown_card_kind": {
+        "code": "unknown_card_kind", "owner": "orchestrator", "repair_mode": "adj",
+        "immutable_metadata": False, "matcher": re.compile(r"^[^:]+:\s*標題沒有已知卡片類型"),
+    },
+    "card_before_pipeline_start": {
+        "code": "card_before_pipeline_start", "owner": "orchestrator", "repair_mode": "adj",
+        "immutable_metadata": False, "matcher": re.compile(r"^[^:]+:\s*\[[^\]]+\] 位於 EPIC 流程起點"),
+    },
+    "card_beyond_pipeline_stop": {
+        "code": "card_beyond_pipeline_stop", "owner": "orchestrator", "repair_mode": "adj",
+        "immutable_metadata": False, "matcher": re.compile(r"^[^:]+:\s*\[[^\]]+\] 超出 EPIC 目前流程區段"),
+    },
+    "incomplete_parent_handoff": {
+        "code": "incomplete_parent_handoff", "owner": "orchestrator", "repair_mode": "adj",
+        "immutable_metadata": False, "matcher": re.compile(r"^[^:]+:\s*\[[^\]]+\] 的前置 \[[^\]]+\] \S+ 交接 metadata 不完整"),
+    },
+    "card_body_length": {
+        "code": "card_body_length", "owner": "orchestrator", "repair_mode": "adj",
+        "immutable_metadata": False, "matcher": None,
+    },
+    "adj_lap_limit_exceeded": {
+        "code": "adj_lap_limit_exceeded", "owner": "orchestrator", "repair_mode": "adj",
+        "immutable_metadata": False, "matcher": re.compile(r"^[^:]+:\s*已有 \d+ 張 \[ADJ\] 處理這張卡"),
+    },
+    "ship_post_hoc_patch_limit": {
+        "code": "ship_post_hoc_patch_limit", "owner": "orchestrator", "repair_mode": "adj",
+        "immutable_metadata": False, "matcher": re.compile(r"^[^:]+:\s*\[SHIP\] 開始執行後已事後追加"),
+    },
+    "invalid_adj_creator": {
+        "code": "invalid_adj_creator", "owner": "orchestrator", "repair_mode": "adj",
+        "immutable_metadata": False, "matcher": re.compile(r"^[^:]+:\s*\[ADJ\] 由 .+ 建立"),
+    },
+    "invalid_work_creator": {
+        "code": "invalid_work_creator", "owner": "orchestrator", "repair_mode": "adj",
+        "immutable_metadata": False, "matcher": re.compile(r"^[^:]+:\s*\[(RES|ARCH|DEV|OPS|SHIP)\] 由 .+ 建立"),
+    },
+    "card_executor_mismatch": {
+        "code": "card_executor_mismatch", "owner": "orchestrator", "repair_mode": "adj",
+        "immutable_metadata": False, "matcher": None,
+    },
+    "write_card_disallowed": {
+        "code": "write_card_disallowed", "owner": "orchestrator", "repair_mode": "adj",
+        "immutable_metadata": False, "matcher": re.compile(r"^[^:]+:\s*本 EPIC 為 .+，禁止建立 \[(DEV|OPS)\] 卡"),
+    },
+    "repo_protection_missing": {
+        "code": "repo_protection_missing", "owner": "operator", "repair_mode": "operator_escalate",
+        "immutable_metadata": False, "matcher": re.compile(r"^[^:]+:\s*repo 保護尚未啟用"),
+    },
+    "completion_contract_mismatch": {
+        "code": "completion_contract_mismatch", "owner": "orchestrator", "repair_mode": "adj",
+        "immutable_metadata": False, "matcher": re.compile(r"^[^:]+:\s*completion_contract 應為 "),
+    },
+    "missing_downstream_ship": {
+        "code": "missing_downstream_ship", "owner": "orchestrator", "repair_mode": "adj",
+        "immutable_metadata": False, "matcher": re.compile(r"^[^:]+:\s*\[(DEV|OPS)\] 後面沒有 \[SHIP\]"),
+    },
+    "done_section_problem": {
+        "code": "done_section_problem", "owner": "orchestrator", "repair_mode": "adj",
+        "immutable_metadata": False, "matcher": None,
+    },
+    "post_handoff_card_problem": {
+        "code": "post_handoff_card_problem", "owner": "orchestrator", "repair_mode": "adj",
+        "immutable_metadata": False, "matcher": None,
+    },
+    "allowed_scope_problem": {
+        "code": "allowed_scope_problem", "owner": "orchestrator", "repair_mode": "adj",
+        "immutable_metadata": False, "matcher": None,
+    },
+    "arch_handoff_invalid": {
+        "code": "arch_handoff_invalid", "owner": "orchestrator", "repair_mode": "adj",
+        "immutable_metadata": False, "matcher": re.compile(r"^[^:]+:\s*\[(DEV|OPS)\] 的父卡 \[ARCH\] \S+ 缺少有效結構化交接"),
+    },
+    "arch_scope_files_missing": {
+        "code": "arch_scope_files_missing", "owner": "orchestrator", "repair_mode": "adj",
+        "immutable_metadata": False, "matcher": re.compile(r"^[^:]+:\s*\[(DEV|OPS)\] 的 `Allowed-Scope` 漏列父卡 \[ARCH\]"),
+    },
+    "pr_card_covers_only_manual_ac": {
+        "code": "pr_card_covers_only_manual_ac", "owner": "orchestrator", "repair_mode": "adj",
+        "immutable_metadata": False, "matcher": re.compile(r"^[^:]+:\s*\[(DEV|OPS)\] 覆蓋的 AC（.+）全為 \[manual\]"),
+    },
+    "missing_goal_mode": {
+        "code": "missing_goal_mode", "owner": "orchestrator", "repair_mode": "adj",
+        "immutable_metadata": False, "matcher": re.compile(r"^[^:]+:\s*\[(DEV|OPS)\] 沒有 goal_mode"),
+    },
+    "review_round_breaker_tripped": {
+        "code": "review_round_breaker_tripped", "owner": "orchestrator", "repair_mode": "adj",
+        "immutable_metadata": False, "matcher": None,
+    },
+    "ship_contract_problem": {
+        "code": "ship_contract_problem", "owner": "orchestrator", "repair_mode": "adj",
+        "immutable_metadata": False, "matcher": None,
+    },
+    "outside_project": {
+        "code": "outside_project", "owner": "operator", "repair_mode": "operator_escalate",
+        "immutable_metadata": True, "matcher": re.compile(r"^[^:]+:\s*工作區\s+.+\s+不在本專案\s+"),
+    },
+    "disconnected_from_epic": {
+        "code": "disconnected_from_epic", "owner": "orchestrator", "repair_mode": "adj",
+        "immutable_metadata": False, "matcher": re.compile(r"^[^:]+:\s*沒有接到 EPIC 的 parent 鏈"),
+    },
+    "uncovered_ac": {
+        "code": "uncovered_ac", "owner": "orchestrator", "repair_mode": "adj",
+        "immutable_metadata": False, "matcher": re.compile(r"^[^:]+:\s*AC-\d+ 沒有任何卡片負責"),
+    },
+}
+
+
+def _make_plan_finding(code: str, message: str) -> dict:
+    spec = PLAN_RULE_REGISTRY[code]
+    return {
+        "code": spec["code"],
+        "owner": spec["owner"],
+        "repair_mode": spec["repair_mode"],
+        "message": message,
+    }
+
+
+def classify_plan_rule_message(message: str) -> dict:
+    """Classify a deterministic plan rule message using `PLAN_RULE_REGISTRY` matchers."""
+    for spec in PLAN_RULE_REGISTRY.values():
+        matcher = spec.get("matcher")
+        if matcher is not None and matcher.search(message or ""):
+            return {
+                "code": spec["code"],
+                "owner": spec["owner"],
+                "repair_mode": spec["repair_mode"],
+                "message": message,
+            }
+    return {
+        "code": "unclassified",
+        "owner": "orchestrator",
+        "repair_mode": "adj",
+        "message": message,
+    }
+
+
+def plan_rule_findings(board: str, epic: str, cards: dict[str, dict]) -> list[dict]:
     e = entry(board)
     repo_cfg = policy_lib.load_repo_config(e.get("path"))
     req_scope = policy_lib.repo_require_allowed_scope(
         repo_cfg, {**POLICY, "require_allowed_scope": REQUIRE_ALLOWED_SCOPE}
     )
     test_paths = policy_lib.repo_test_paths(repo_cfg, POLICY)
-    found: list[str] = []
+    found: list[dict] = []
     feeds = set()  # cards on a parent path into the EPIC
     stack = list(cards[epic]["parents"])
     while stack:
@@ -2162,11 +2412,11 @@ def plan_rules(board: str, epic: str, cards: dict[str, dict]) -> list[str]:
     )
     in_discovery_phase = (not auth_errors) and (not has_delivery_card) and has_open_exploration_card
     for herr in auth_errors:
-        found.append(f"{epic}: {herr}")
+        found.append(_make_plan_finding("epic_auth_error", f"{epic}: {herr}"))
     for pprob in pipe_spec["problems"]:
-        found.append(f"{epic}: {pprob}")
+        found.append(_make_plan_finding("epic_pipeline_invalid", f"{epic}: {pprob}"))
     if not acs:
-        found.append(f"{epic}: EPIC 沒有編號驗收條件（AC-1、AC-2…）")
+        found.append(_make_plan_finding("epic_missing_acs", f"{epic}: EPIC 沒有編號驗收條件（AC-1、AC-2…）"))
     skip_scenarios = (not auth_errors) and (
         ship_only
         or in_discovery_phase
@@ -2180,7 +2430,8 @@ def plan_rules(board: str, epic: str, cards: dict[str, dict]) -> list[str]:
     )
     for a in spec:
         probs = [p for p in spec_problems(a) if not (skip_scenarios and "沒有任何情境" in p)]
-        found += [f"{epic}: {p}" for p in probs]
+        for p in probs:
+            found.append(_make_plan_finding("epic_ac_spec_problem", f"{epic}: {p}"))
     if not skip_scenarios:
         clause_root = _clause_repo_root(board, e.get("path"), cards)
         eff_cfg = {**repo_cfg, **(policy_lib.load_repo_config(clause_root) if clause_root else {})}
@@ -2188,32 +2439,36 @@ def plan_rules(board: str, epic: str, cards: dict[str, dict]) -> list[str]:
         _, clause_errs = _scenario_clause_findings(
             board, epic, spec, clause_root, require_clauses=req_clauses
         )
-        found.extend(f"{epic}: {msg}" for msg in clause_errs)
-    found += plan_manual_rules(epic, spec)
+        for msg in clause_errs:
+            found.append(_make_plan_finding("epic_clause_problem", f"{epic}: {msg}"))
+    for mmsg in plan_manual_rules(epic, spec):
+        found.append(_make_plan_finding("manual_ac_advisory", mmsg))
     body_by_tid = {}
     for msg in plan_body_rules(cards):
         body_by_tid[msg.split(":", 1)[0]] = msg
     if cap_msg := breakers.epic_card_cap_finding(epic, cards, card_type, MAX_EPIC_CARDS):
-        found.append(cap_msg)
+        found.append(_make_plan_finding("epic_card_cap", cap_msg))
     for tid, c in cards.items():
         kind = card_type(c["title"])
         if kind not in CARDS:
-            found.append(f"{tid}: 標題沒有已知卡片類型 [{'/'.join(CARDS)}]")
+            found.append(_make_plan_finding("unknown_card_kind", f"{tid}: 標題沒有已知卡片類型 [{'/'.join(CARDS)}]"))
             continue
         if tid != epic and pipeline_lib.is_user_paused_card(c):
             continue  # explicitly parked by/for user; do not emit spurious plan/ADJ findings
         if tid != epic and c["status"] not in ("done", "archived", "scheduled") and pipeline_lib.is_card_before_start(kind, pipe_spec, POLICY):
-            found.append(
+            found.append(_make_plan_finding(
+                "card_before_pipeline_start",
                 f"{tid}: [{kind}] 位於 EPIC 流程起點（Start-At={pipe_spec['start_at']}）之前，"
-                "不應處於執行狀態；請確認前置或調整 `Start-At:`"
-            )
+                "不應處於執行狀態；請確認前置或調整 `Start-At:`",
+            ))
         if tid != epic and c["status"] not in ("done", "archived", "scheduled") and pipeline_lib.is_card_beyond_stop(kind, pipe_spec, POLICY):
             if not (c["status"] == "blocked" and c.get("block_kind") == "dependency"
                     and _card_has_pipeline_stop_hold(board, epic, tid, card=c)):
-                found.append(
+                found.append(_make_plan_finding(
+                    "card_beyond_pipeline_stop",
                     f"{tid}: [{kind}] 超出 EPIC 目前流程區段（Stop-After={pipe_spec['stop_after']}），"
-                    "不可處於可派工狀態；請由 tick 暫停或待 `devflow epic advance` 推進後再執行"
-                )
+                    "不可處於可派工狀態；請由 tick 暫停或待 `devflow epic advance` 推進後再執行",
+                ))
         if c["status"] == "done":
             continue  # history; only pending work can still go wrong
         if tid != epic and c["status"] not in ("done", "archived"):
@@ -2226,52 +2481,78 @@ def plan_rules(board: str, epic: str, cards: dict[str, dict]) -> list[str]:
                     pmeta, has_run = completed_card_handoff(board, pid, pc)
                     if has_run:
                         if herrs := handoff_lib.validate_card_handoff(pkind, pmeta, POLICY):
-                            found.append(
+                            found.append(_make_plan_finding(
+                                "incomplete_parent_handoff",
                                 f"{tid}: [{kind}] 的前置 [{pkind}] {pid} 交接 metadata 不完整"
-                                f"（{'；'.join(herrs)}），請補齊結構化交接欄位"
-                            )
+                                f"（{'；'.join(herrs)}），請補齊結構化交接欄位",
+                            ))
         if tid in body_by_tid:
-            found.append(body_by_tid[tid])
+            found.append(_make_plan_finding("card_body_length", body_by_tid[tid]))
         if kind not in ("EPIC", "ADJ", "ADV") and len(laps := adjs_for(tid, cards)) > ADJ_PER_CARD:
-            found.append(f"{tid}: 已有 {len(laps)} 張 [ADJ] 處理這張卡（{', '.join(sorted(laps))}）：不再開下一輪，照 devflow-orchestrate"
-                         "「C. 調整」把卡在哪、試過什麼、A/B 選項交給使用者選路")
+            found.append(_make_plan_finding(
+                "adj_lap_limit_exceeded",
+                f"{tid}: 已有 {len(laps)} 張 [ADJ] 處理這張卡（{', '.join(sorted(laps))}）：不再開下一輪，照 devflow-orchestrate"
+                "「C. 調整」把卡在哪、試過什麼、A/B 選項交給使用者選路",
+            ))
         if (
             kind == "SHIP"
             and len(post_hoc := ship_post_hoc_parents(tid, cards)) > SHIP_PATCH_LIMIT
             and any(cards[p]["status"] != "done" for p in post_hoc)
         ):
-            found.append(f"{tid}: [SHIP] 開始執行後已事後追加 {len(post_hoc)} 張 [DEV]/[OPS] 補丁卡"
-                         f"（{', '.join(post_hoc)}，上限 {SHIP_PATCH_LIMIT}）：停止繼續加開補丁 PR，"
-                         "請 orchestrator 透過 needs_input 確認如何縮小範圍，或由使用者另行授權新的 EPIC。")
+            found.append(_make_plan_finding(
+                "ship_post_hoc_patch_limit",
+                f"{tid}: [SHIP] 開始執行後已事後追加 {len(post_hoc)} 張 [DEV]/[OPS] 補丁卡"
+                f"（{', '.join(post_hoc)}，上限 {SHIP_PATCH_LIMIT}）：停止繼續加開補丁 PR，"
+                "請 orchestrator 透過 needs_input 確認如何縮小範圍，或由使用者另行授權新的 EPIC。",
+            ))
         if kind == "ADJ" and c.get("created_by") and c["created_by"] not in ADJ_CREATORS:
-            found.append(f"{tid}: [ADJ] 由 {c.get('created_by')} 建立；[ADJ] 只由 orchestrator、dispatcher tick、"
-                         "advisor 建，其他角色照自己 skill 的失敗處理建卡或寫 followups（devflow skill「誰定流程」）")
+            found.append(_make_plan_finding(
+                "invalid_adj_creator",
+                f"{tid}: [ADJ] 由 {c.get('created_by')} 建立；[ADJ] 只由 orchestrator、dispatcher tick、"
+                "advisor 建，其他角色照自己 skill 的失敗處理建卡或寫 followups（devflow skill「誰定流程」）",
+            ))
         if kind in ("RES", "ARCH", "DEV", "OPS", "SHIP") and c.get("created_by") and c["created_by"] not in WORK_CREATORS:
-            found.append(f"{tid}: [{kind}] 由 {c.get('created_by')} 建立；工作卡只由 orchestrator 規劃建立"
-                         "（devops 僅依失敗處理建修正卡），其他角色將需求交 orchestrator 拆卡")
+            found.append(_make_plan_finding(
+                "invalid_work_creator",
+                f"{tid}: [{kind}] 由 {c.get('created_by')} 建立；工作卡只由 orchestrator 規劃建立"
+                "（devops 僅依失敗處理建修正卡），其他角色將需求交 orchestrator 拆卡",
+            ))
         # PR cards move to the reviewer while in the review column; executors follow paired declarative policy.
-        found.extend(_card_executor_problems(tid, kind, c["assignee"], c["workspace_kind"] or "scratch", mode_cfg))
+        for emsg in _card_executor_problems(tid, kind, c["assignee"], c["workspace_kind"] or "scratch", mode_cfg):
+            found.append(_make_plan_finding("card_executor_mismatch", emsg))
         if kind in ("DEV", "OPS"):
             if not allow_write:
                 limit_label = _write_limit_label(epic_mode, allow_write_override, auth_errors)
-                found.append(f"{tid}: 本 EPIC 為 {limit_label}（不開放改程式補丁），禁止建立 [{kind}] 卡；如需改碼請另開允許寫入的 EPIC")
+                found.append(_make_plan_finding(
+                    "write_card_disallowed",
+                    f"{tid}: 本 EPIC 為 {limit_label}（不開放改程式補丁），禁止建立 [{kind}] 卡；如需改碼請另開允許寫入的 EPIC",
+                ))
             contract = c.get("completion_contract") or "local-only"
             # Hermes pins OWNER/REPO to the exact PR URL once the card publishes its PR.
             ok_yes = contract == e["repo"] or contract.startswith(f"https://github.com/{e['repo']}/pull/")
             if not e.get("contract"):
-                found.append(f"{tid}: repo 保護尚未啟用；先設定並回讀 required checks，不可用 local-only 出貨")
+                found.append(_make_plan_finding(
+                    "repo_protection_missing",
+                    f"{tid}: repo 保護尚未啟用；先設定並回讀 required checks，不可用 local-only 出貨",
+                ))
             if not ok_yes:
-                found.append(f"{tid}: completion_contract 應為 {e['repo']}，現在是 {contract}")
+                found.append(_make_plan_finding(
+                    "completion_contract_mismatch",
+                    f"{tid}: completion_contract 應為 {e['repo']}，現在是 {contract}",
+                ))
             ships = [x for x in c["children"] if card_type(cards.get(x, {}).get("title", "")) == "SHIP"]
             if need_ship and not ships:
-                found.append(f"{tid}: [{kind}] 後面沒有 [SHIP]，PR 不會合併或整合驗收")
+                found.append(_make_plan_finding(
+                    "missing_downstream_ship",
+                    f"{tid}: [{kind}] 後面沒有 [SHIP]，PR 不會合併或整合驗收",
+                ))
             if (why := done_problem(c["title"], c["body"])):
-                found.append(f"{tid}: [{kind}] {why}")
+                found.append(_make_plan_finding("done_section_problem", f"{tid}: [{kind}] {why}"))
             for why in post_handoff_card_problems(kind, c["body"]):
-                found.append(f"{tid}: [{kind}] {why}")
+                found.append(_make_plan_finding("post_handoff_card_problem", f"{tid}: [{kind}] {why}"))
             card_contract = scope_lib.parse_card_contract(c["body"])
             for scope_prob in scope_lib.allowed_scope_problems(card_contract["allowed_scope"], required=req_scope):
-                found.append(f"{tid}: [{kind}] {scope_prob}")
+                found.append(_make_plan_finding("allowed_scope_problem", f"{tid}: [{kind}] {scope_prob}"))
             if req_scope:
                 for pid in _ancestor_arch_ids(tid, cards):
                     pc = cards.get(pid)
@@ -2279,44 +2560,58 @@ def plan_rules(board: str, epic: str, cards: dict[str, dict]) -> list[str]:
                         arch_meta, _ = completed_card_handoff(board, pid, pc)
                         arch_files, handoff_errs = handoff_lib.validate_arch_handoff(arch_meta, POLICY)
                         if handoff_errs:
-                            found.append(
+                            found.append(_make_plan_finding(
+                                "arch_handoff_invalid",
                                 f"{tid}: [{kind}] 的父卡 [ARCH] {pid} 缺少有效結構化交接"
-                                f"（{'；'.join(handoff_errs)}），無法略過 Allowed-Scope 檢查"
-                            )
+                                f"（{'；'.join(handoff_errs)}），無法略過 Allowed-Scope 檢查",
+                            ))
                         elif card_contract["allowed_scope"]:
                             if missing_arch := handoff_lib.missing_arch_scope_files(
                                 arch_files, card_contract["allowed_scope"], test_paths=test_paths
                             ):
-                                found.append(
+                                found.append(_make_plan_finding(
+                                    "arch_scope_files_missing",
                                     f"{tid}: [{kind}] 的 `Allowed-Scope` 漏列父卡 [ARCH] {pid} 規劃的檔案："
                                     + ", ".join(missing_arch[:8])
-                                    + (f" 等共 {len(missing_arch)} 檔" if len(missing_arch) > 8 else "")
-                                )
+                                    + (f" 等共 {len(missing_arch)} 檔" if len(missing_arch) > 8 else ""),
+                                ))
             covered = list(dict.fromkeys(
                 ac for m in COVER_LINE.finditer(c["body"] or "") for ac in re.findall(r"\bAC-\d+\b", m.group(0))
                 if ac in ac_types))
             if covered and all(ac_types[ac] == "manual" for ac in covered):
-                found.append(f"{tid}: [{kind}] 覆蓋的 AC（{', '.join(covered)}）全為 [manual]（0 個可執行情境）；"
-                             "PR 卡無法通過 check acceptance 的 Covers 核對，請改覆蓋可執行 AC 或與對應實作合併")
+                found.append(_make_plan_finding(
+                    "pr_card_covers_only_manual_ac",
+                    f"{tid}: [{kind}] 覆蓋的 AC（{', '.join(covered)}）全為 [manual]（0 個可執行情境）；"
+                    "PR 卡無法通過 check acceptance 的 Covers 核對，請改覆蓋可執行 AC 或與對應實作合併",
+                ))
             # Goal mode: a turn that stops without a kanban terminal call ("waiting for CI") gets a
             # continuation turn instead of a protocol-violation crash and the 24h active_pr hold.
             if not c.get("goal_mode"):
-                found.append(f"{tid}: [{kind}] 沒有 goal_mode，developer 停下沒呼叫終結工具時會被記 crash 並扣住；"
-                             "待處理卡可由 devflow tick 原地補開，若已啟動或無法補開則作廢此卡並以 goal_mode=true 重建")
+                found.append(_make_plan_finding(
+                    "missing_goal_mode",
+                    f"{tid}: [{kind}] 沒有 goal_mode，developer 停下沒呼叫終結工具時會被記 crash 並扣住；"
+                    "待處理卡可由 devflow tick 原地補開，若已啟動或無法補開則作廢此卡並以 goal_mode=true 重建",
+                ))
             cr_count = kanban_adapter.card_changes_requested_count(BOARDS, board, tid)
             brk = breakers.review_round_breaker(
                 github_rejections=0, kanban_rejections=cr_count, approved_latest=False, max_rounds=MAX_REVIEW_ROUNDS
             )
             if brk["tripped"]:
-                found.append(f"{tid}: [{kind}] {brk['reason']}")
+                found.append(_make_plan_finding("review_round_breaker_tripped", f"{tid}: [{kind}] {brk['reason']}"))
         if kind == "SHIP":
             for why in ship_contract_card_problems(kind, c["body"], epic_body=cards[epic]["body"]):
-                found.append(f"{tid}: [{kind}] {why}")
+                found.append(_make_plan_finding("ship_contract_problem", f"{tid}: [{kind}] {why}"))
         if (where := outside_project(board, c)):
-            found.append(f"{tid}: 工作區 {where} 不在本專案 {entry(board)['path']}：devflow 卡只改目標 repo；"
-                         "根因在 Hermes 時照 README「Hermes 原生限制與對應」處理，不建修 Hermes 或共用設施的卡")
+            found.append(_make_plan_finding(
+                "outside_project",
+                f"{tid}: 工作區 {where} 不在本專案 {entry(board)['path']}：devflow 卡只改目標 repo；"
+                "根因在 Hermes 時照 README「Hermes 原生限制與對應」處理，不建修 Hermes 或共用設施的卡",
+            ))
         if kind not in ("EPIC", "ADV", "ADJ") and tid not in feeds:
-            found.append(f"{tid}: 沒有接到 EPIC 的 parent 鏈，EPIC 驗收不會等它")
+            found.append(_make_plan_finding(
+                "disconnected_from_epic",
+                f"{tid}: 沒有接到 EPIC 的 parent 鏈，EPIC 驗收不會等它",
+            ))
     work_cards = [
         c for t, c in cards.items()
         if t != epic and c.get("status") != "archived"
@@ -2326,8 +2621,18 @@ def plan_rules(board: str, epic: str, cards: dict[str, dict]) -> list[str]:
     if work_cards and not in_discovery_phase:
         for ac in acs:
             if not re.search(rf"\b{ac}\b", work):
-                found.append(f"{epic}: {ac} 沒有任何卡片負責（卡片 body 要寫明覆蓋哪些 AC）")
+                found.append(_make_plan_finding(
+                    "uncovered_ac",
+                    f"{epic}: {ac} 沒有任何卡片負責（卡片 body 要寫明覆蓋哪些 AC）",
+                ))
     return found
+
+
+def plan_rules(board: str, epic: str, cards: dict[str, dict]) -> list[str]:
+    return [f["message"] for f in plan_rule_findings(board, epic, cards)]
+
+
+_DEFAULT_PLAN_RULES = plan_rules
 
 
 PLAN_QUESTIONS = [
@@ -2503,11 +2808,24 @@ def check_plan(board: str, epic: str, *, advise: bool, cards: dict[str, dict] | 
     cards = cards or plan_cards(board, epic)
     if card_type(cards[epic]["title"]) != "EPIC":
         die(f"{epic} is not an [EPIC] card")
-    rules = plan_rules(board, epic, cards)
+    if plan_rules is _DEFAULT_PLAN_RULES:
+        raw_findings = plan_rule_findings(board, epic, cards)
+        rules = [f["message"] for f in raw_findings]
+        by_msg = {f["message"]: f for f in raw_findings}
+    else:
+        rules = plan_rules(board, epic, cards)
+        by_msg = {m: classify_plan_rule_message(m) for m in rules}
     manual = set(plan_manual_rules(epic, epic_acceptance_spec(board, epic, cards[epic]["body"])))
     body_notes = set(plan_body_rules(cards))
     readiness = readiness_rules(board, cards)
     actionable_rules = [f for f in (rules + readiness) if f not in manual and f not in body_notes]
+    actionable_findings = [
+        by_msg[m] if m in by_msg else (
+            {"code": "readiness_unmet", "owner": "orchestrator", "repair_mode": "adj", "message": m}
+            if m in readiness else classify_plan_rule_message(m)
+        )
+        for m in actionable_rules
+    ]
     findings = rules + readiness
     if run_llm:
         risks, note, risk, gating_list = _evaluate_plan_risks(epic, cards)
@@ -2531,7 +2849,8 @@ def check_plan(board: str, epic: str, *, advise: bool, cards: dict[str, dict] | 
         else:
             keys[f] = [f"{f} @ {w}" for w in work] or [f]
     report = {"board": board, "epic": epic, "cards": len(cards), "findings": findings,
-              "actionable_rules": actionable_rules, "gating_risks": sorted(gating_texts),
+              "actionable_rules": actionable_rules, "actionable_findings": actionable_findings,
+              "gating_risks": sorted(gating_texts),
               "risks": risks, "note": note, "llm_skipped": not run_llm,
               "advised": sorted({k for ks in keys.values() for k in ks}) if advise and not note else []}
     new = [f for f in advisory if any(k not in advised for k in keys[f])]
@@ -3636,13 +3955,54 @@ def plan_cap_reason(epic: str, epic_card: dict, rules: list[str], adjs: list[str
     )
 
 
-def open_plan_adj(board: str, epic: str, cards: dict[str, dict], rules: list[str], st: dict) -> tuple[str | None, bool]:
+def operator_escalate_reason(board: str, epic: str, epic_card: dict, findings: list[dict]) -> str:
+    codes = {f.get("code") for f in findings}
+    rule_list = "；".join(f["message"] for f in findings)
+    steps: list[str] = []
+    if "outside_project" in codes:
+        steps.append(
+            f"執行 `devflow repo bind {board}` 將既有開放卡片從舊工作區遷移至已綁定專案路徑；"
+            "若卡片刻意指向外部非目標 repo 路徑，請封存該卡並在已綁定工作區重建"
+        )
+    if "repo_protection_missing" in codes:
+        steps.append("在 GitHub 啟用目標 repo 的 branch protection 與 required checks 並回讀驗證")
+    if not steps:
+        steps.append("依上述規則完成操作者層級修正後解除封鎖")
+    guidance = "；".join(steps)
+    return (
+        f"問題：{epic} 有操作者層級的計畫規則問題，無法由 [ADJ] 自動修正，請操作者處理後再繼續？"
+        "選項：A 依指引完成操作者修正後恢復 / B 封存並於已綁定工作區重建卡片（建議 A）\n"
+        f"背景：{epic}（{epic_card.get('title', '')}）觸發需操作者處理的確定性規則：{rule_list}\n"
+        f"A：{guidance}。\n"
+        "B：封存目前無法就地改 metadata 的卡片，於正確綁定工作區重新建立。\n"
+        "建議：完成操作者修正後恢復此 EPIC，不另開無效的 [ADJ] 計畫規則修正卡。"
+    )
+
+
+def _plan_adj_body(epic: str, rules: list[str]) -> str:
+    return (
+        f"EPIC: {epic}\n\n## 目標\n修正計畫中的卡片設定或範圍問題，讓流程繼續推進。\n\n"
+        "## 待修正項目\n" + "\n".join(f"- {f}" for f in rules)
+    )
+
+
+def open_plan_adj(
+    board: str,
+    epic: str,
+    cards: dict[str, dict],
+    rules: list[str],
+    st: dict,
+    *,
+    findings: list[dict] | None = None,
+) -> tuple[str | None, bool]:
     """Wake orchestrator when a sleeping EPIC has actionable deterministic rule findings: comment on
     an already-runnable [ADJ] for the plan, else open one `[ADJ] 計畫規則修正 <epic>` (tracking the
     repair task's lifecycle so a completed/non-runnable [ADJ] that left rules unresolved does not
-    silence later checks). Once `ADJ_PER_CARD` plan-repair [ADJ] cards have been opened without an
-    effective handler, escalate unresolved or new rules to a durable `needs_input` block on `epic`.
-    Returns `(handler_or_user, retry)`."""
+    silence later checks). Findings with `repair_mode == "operator_escalate"` NEVER spawn an [ADJ];
+    when only operator findings exist or an operator finding blocks an immutable card (e.g. EPIC),
+    escalate directly once to `needs_input` on `epic`. Once `ADJ_PER_CARD` plan-repair [ADJ] cards
+    have been opened without an effective handler, escalate unresolved or new rules to a durable
+    `needs_input` block on `epic`. Returns `(handler_or_user, retry)`."""
     import hashlib
     plan_adj = st.setdefault("plan_adj", {})
     if not rules:
@@ -3660,8 +4020,35 @@ def open_plan_adj(board: str, epic: str, cards: dict[str, dict], rules: list[str
                 except (SystemExit, Exception) as err:  # noqa: BLE001 - best-effort zombie cleanup
                     print(f"devflow: auto-archive resolved plan-adj {board}/{t} failed: {err}", file=sys.stderr)
         return None, False
-    rkey = hashlib.sha1("\n".join(sorted(rules)).encode()).hexdigest()[:8]
+    resolved_findings = list(findings) if findings is not None else [classify_plan_rule_message(m) for m in rules]
+    operator_findings = [f for f in resolved_findings if f.get("repair_mode") == "operator_escalate"]
+    adj_findings = [f for f in resolved_findings if f.get("repair_mode") != "operator_escalate"]
     rec = plan_adj.get(epic)
+    if operator_findings:
+        blocks_immutable = any(
+            (f.get("message") or "").startswith(f"{epic}:")
+            or PLAN_RULE_REGISTRY.get(f.get("code") or "", {}).get("immutable_metadata")
+            for f in operator_findings
+        )
+        if not adj_findings or blocks_immutable:
+            op_msgs = sorted(f["message"] for f in operator_findings)
+            op_rkey = hashlib.sha1("\n".join(op_msgs).encode()).hexdigest()[:8]
+            if isinstance(rec, dict) and rec.get("rkey") == op_rkey and rec.get("escalated") is not None and waiting(cards.get(epic, {})):
+                return None, False
+            bev, failed = mark_plan_needs_input(
+                board, epic, operator_escalate_reason(board, epic, cards.get(epic, {}), operator_findings)
+            )
+            if bev is not None:
+                if epic in cards:
+                    cards[epic]["status"] = "blocked"
+                    cards[epic]["block_kind"] = "needs_input"
+                plan_adj[epic] = {"escalated": bev, "rkey": op_rkey, "operator": True}
+                return "user", False
+            return None, failed
+    adj_rules = [f["message"] for f in adj_findings]
+    if not adj_rules:
+        return None, False
+    rkey = hashlib.sha1("\n".join(sorted(adj_rules)).encode()).hexdigest()[:8]
     if isinstance(rec, dict):
         if rec.get("rkey") == rkey and effective_plan_adj(rec.get("adj"), cards):
             return None, False
@@ -3671,14 +4058,21 @@ def open_plan_adj(board: str, epic: str, cards: dict[str, dict], rules: list[str
     if (live := runnable_plan_adj(adjs, cards)):
         if isinstance(rec, dict) and rec.get("adj") == live and rec.get("rkey") == rkey:
             return None, False
-        msg = f"devflow check plan 發現待修正的計畫規則錯誤（{epic}）：\n" + "\n".join(f"- {f}" for f in rules)
+        msg = f"devflow check plan 發現待修正的計畫規則錯誤（{epic}）：\n" + "\n".join(f"- {f}" for f in adj_rules)
         if hand_to_adj(board, live, cards[live], msg):
             plan_adj[epic] = {"adj": live, "rkey": rkey}
             return live, False
         return None, True
     repair_adjs = sorted(t for t in adjs if (cards[t].get("title") or "").startswith(f"[ADJ] 計畫規則修正 {epic}"))
+    body = _plan_adj_body(epic, adj_rules)
+    # Never spawn a duplicate [ADJ] if an identical-rkey blocked [ADJ] is already waiting for human resolution.
+    for existing in repair_adjs:
+        ec = cards[existing]
+        if waiting(ec) and (ec.get("body") or "").strip() == body.strip():
+            plan_adj[epic] = {"adj": existing, "rkey": rkey}
+            return None, False
     if len(repair_adjs) >= ADJ_PER_CARD:
-        bev, failed = mark_plan_needs_input(board, epic, plan_cap_reason(epic, cards.get(epic, {}), rules, repair_adjs))
+        bev, failed = mark_plan_needs_input(board, epic, plan_cap_reason(epic, cards.get(epic, {}), adj_rules, repair_adjs))
         if bev is not None:
             if epic in cards:
                 cards[epic]["status"] = "blocked"
@@ -3687,8 +4081,6 @@ def open_plan_adj(board: str, epic: str, cards: dict[str, dict], rules: list[str
             return "user", False
         return None, failed
     lap = len(repair_adjs) + 1
-    body = (f"EPIC: {epic}\n\n## 目標\n修正計畫中的卡片設定或範圍問題，讓流程繼續推進。\n\n"
-            "## 待修正項目\n" + "\n".join(f"- {f}" for f in rules))
     res = run([HERMES, "kanban", "--board", board, "create", f"[ADJ] 計畫規則修正 {epic}",
                "--assignee", CARDS["ADJ"]["assignee"], "--workspace", f"dir:{entry(board)['path']}",
                "--body", body, "--idempotency-key", f"plan-adj-{epic}-{rkey}-{lap}",
@@ -3704,6 +4096,9 @@ def open_plan_adj(board: str, epic: str, cards: dict[str, dict], rules: list[str
                               "parents": [], "children": [], "body": body})
     plan_adj[epic] = {"adj": adj_id, "rkey": rkey}
     return adj_id, False
+
+
+_DEFAULT_OPEN_PLAN_ADJ = open_plan_adj
 
 
 def tick_board(board: str, st: dict) -> bool:
@@ -3817,7 +4212,13 @@ def tick_board(board: str, st: dict) -> bool:
                                      advised=frozenset(advised.get(tid, [])), run_llm=run_llm)
                     if advise_on and rep.get("advised"):
                         advised[tid] = sorted(set(advised.get(tid, [])) | set(rep["advised"]))
-                    adj_id, adj_retry = open_plan_adj(board, tid, cards, rep.get("actionable_rules") or [], st)
+                    if open_plan_adj is _DEFAULT_OPEN_PLAN_ADJ:
+                        adj_id, adj_retry = open_plan_adj(
+                            board, tid, cards, rep.get("actionable_rules") or [], st,
+                            findings=rep.get("actionable_findings"),
+                        )
+                    else:
+                        adj_id, adj_retry = open_plan_adj(board, tid, cards, rep.get("actionable_rules") or [], st)
                     retry = adj_retry or retry
                     risk_escalated = False
                     if risk_mode == "needs_input" or rep.get("note") or (
@@ -3835,7 +4236,10 @@ def tick_board(board: str, st: dict) -> bool:
                     elif rep.get("gating_risks") and risk_mode == "needs_input":
                         suffix.append("高風險／範圍疑慮已暫停待出貨 [SHIP] 等待使用者定錨")
                     if adj_id == "user":
-                        suffix.append("已達 [ADJ] 修正上限，已轉 needs_input 通知使用者決定")
+                        if ((st.get("plan_adj") or {}).get(tid) or {}).get("operator"):
+                            suffix.append("需操作者處理（不開 [ADJ]），已轉 needs_input 通知使用者")
+                        else:
+                            suffix.append("已達 [ADJ] 修正上限，已轉 needs_input 通知使用者決定")
                     elif adj_id:
                         suffix.append(f"已交 {adj_id} 喚醒 orchestrator 修正")
                     if suffix:

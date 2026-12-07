@@ -10,6 +10,7 @@ from pathlib import Path
 import shutil
 import sqlite3
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest import mock
@@ -365,6 +366,152 @@ class NativePlanRiskAndRecurrenceTests(unittest.TestCase):
         self.assertEqual(bkind, "needs_input")
         self.assertGreaterEqual(recur, 2)
         self.assertEqual(len(loop_evs), 1)
+
+    def test_bind_project_migrates_stale_open_cards_writes_audit_event_and_clears_plan_rules(self) -> None:
+        """Open EPIC with legacy BOARDS/<slug>/repo workspace_path + archived project_id is detected
+        by binding_plan / repo doctor, migrated atomically by bind_project (even on an already-bound
+        board) with an audit event, clears outside_project in plan_rules, and leaves done cards and
+        unrelated external workspace_path cards untouched (fail-closed)."""
+        slug = "migrate-board"
+        repo = "acme-org/migrate-svc"
+        bound_dir = self.root / "workspaces" / "migrate-svc"
+        legacy_dir = self.df.BOARDS / slug / "repo"
+        unrelated_dir = self.root / "unrelated-external"
+        _init_git_repo(bound_dir, f"https://github.com/{repo}.git")
+        legacy_dir.mkdir(parents=True, exist_ok=True)
+        unrelated_dir.mkdir(parents=True, exist_ok=True)
+
+        self.df.save_state({
+            slug: {
+                "slug": slug,
+                "repo": repo,
+                "path": str(bound_dir),
+                "port": 19150,
+                "default_branch": "main",
+                "contract": True,
+            },
+        })
+        (self.df.BOARDS / slug / "board.json").write_text(
+            json.dumps({"slug": slug, "project_id": "proj-active", "default_workdir": str(bound_dir)}),
+            encoding="utf-8",
+        )
+        # Create projects.db with active bound project + archived legacy project for the same board.
+        _create_projects_db(
+            self.df.DATA / "projects.db",
+            [("proj-active", slug, str(bound_dir), slug)],
+        )
+        with closing(sqlite3.connect(self.df.DATA / "projects.db")) as c:
+            c.execute(
+                "INSERT INTO projects (id, slug, name, primary_path, board_slug, archived) VALUES (?, ?, ?, ?, ?, 1)",
+                ("proj-archived", f"{slug}-old", f"{slug}-old", str(legacy_dir), slug),
+            )
+            c.commit()
+
+        epic_body = (
+            "## 驗收\n"
+            "- AC-1 [cli] 驗證綁定後不再誤報\n"
+            "  - S1: 正常情境\n"
+            "    - Given: 已綁定工作區\n"
+            "    - When: 執行檢查\n"
+            "    - Then: 通過\n"
+        )
+        db = self.df.BOARDS / slug / "kanban.db"
+        _init_native_board(
+            self.hermes_py,
+            db,
+            [
+                ("t_ep", "[EPIC] migrate me", epic_body, "ready"),
+                ("t_done", "[RES] done legacy", "done", "done"),
+                ("t_ext", "[RES] unrelated ext", "external", "ready"),
+            ],
+        )
+        # Set workspace_kind, workspace_path, and project_id via native DB write.
+        set_ws_code = (
+            "import sys\n"
+            "from pathlib import Path\n"
+            "from hermes_cli import kanban_db_connect as k, kanban_db as kb\n"
+            "c = k.connect(Path(sys.argv[1]))\n"
+            "try:\n"
+            "    with kb.write_txn(c):\n"
+            "        c.execute(\"UPDATE tasks SET workspace_kind='dir', workspace_path=?, project_id=? WHERE id='t_ep'\", (sys.argv[2], 'proj-archived'))\n"
+            "        c.execute(\"UPDATE tasks SET workspace_kind='dir', workspace_path=?, project_id=? WHERE id='t_done'\", (sys.argv[2], 'proj-archived'))\n"
+            "        c.execute(\"UPDATE tasks SET workspace_kind='dir', workspace_path=?, project_id=? WHERE id='t_ext'\", (sys.argv[3], 'proj-active'))\n"
+            "finally:\n"
+            "    c.close()\n"
+        )
+        subprocess.run([self.hermes_py, "-c", set_ws_code, str(db), str(legacy_dir), str(unrelated_dir)], check=True)
+
+        # 1. Before migration: binding_plan detects migrate-open-cards; doctor reports state='needs-bind'.
+        proj, actions, problems = self.df.binding_plan(slug)
+        self.assertEqual(proj["id"], "proj-active")
+        self.assertEqual(problems, [])
+        self.assertIn("migrate-open-cards", actions)
+
+        orig_deploy_readiness = self.df.deploy_readiness
+        orig_gh_login = self.df.gh_login
+        self.addCleanup(setattr, self.df, "deploy_readiness", orig_deploy_readiness)
+        self.addCleanup(setattr, self.df, "gh_login", orig_gh_login)
+        self.df.deploy_readiness = lambda s: []
+        self.df.gh_login = lambda role: f"{role}-acct"
+        buf = io.StringIO()
+        with redirect_stdout(buf), self.assertRaises(SystemExit) as cm:
+            self.df.cmd_repo_doctor(argparse.Namespace(slug=slug))
+        self.assertEqual(cm.exception.code, 1)
+        doc_before = json.loads(buf.getvalue())
+        self.assertEqual(doc_before["state"], "needs-bind")
+        self.assertIn("migrate-open-cards", doc_before["actions"])
+
+        # 2. Before migration: plan_rule_findings reports outside_project with owner=operator, repair_mode=operator_escalate.
+        cards_before = self.df.plan_cards(slug, "t_ep")
+        findings_before = self.df.plan_rule_findings(slug, "t_ep", cards_before)
+        outside = [f for f in findings_before if f["code"] == "outside_project"]
+        self.assertEqual(len(outside), 1)
+        self.assertEqual(outside[0]["owner"], "operator")
+        self.assertEqual(outside[0]["repair_mode"], "operator_escalate")
+
+        # 3. Run bind_project on the ALREADY-BOUND board -> migrates t_ep only, writes audit event.
+        res = self.df.bind_project(slug)
+        self.assertEqual(res["id"], "proj-active")
+        self.assertEqual(res["migrated_cards"], ["t_ep"])
+
+        with closing(sqlite3.connect(db)) as c:
+            c.row_factory = sqlite3.Row
+            rows = {r["id"]: dict(r) for r in c.execute("SELECT id, workspace_path, project_id FROM tasks")}
+            evs = [dict(r) for r in c.execute("SELECT task_id, kind, payload FROM task_events WHERE kind = 'workspace_migrated'")]
+
+        self.assertEqual(rows["t_ep"]["workspace_path"], str(bound_dir.resolve()))
+        self.assertEqual(rows["t_ep"]["project_id"], "proj-active")
+        # Done card and unrelated external path card are NOT migrated (fail-closed).
+        self.assertEqual(rows["t_done"]["workspace_path"], str(legacy_dir))
+        self.assertEqual(rows["t_done"]["project_id"], "proj-archived")
+        self.assertEqual(rows["t_ext"]["workspace_path"], str(unrelated_dir))
+        self.assertEqual(rows["t_ext"]["project_id"], "proj-active")
+        # Audit event recorded for t_ep only.
+        self.assertEqual(len(evs), 1)
+        self.assertEqual(evs[0]["task_id"], "t_ep")
+        payload = json.loads(evs[0]["payload"])
+        self.assertEqual(payload["from_workspace_path"], str(legacy_dir))
+        self.assertEqual(payload["to_workspace_path"], str(bound_dir.resolve()))
+        self.assertEqual(payload["from_project_id"], "proj-archived")
+        self.assertEqual(payload["to_project_id"], "proj-active")
+
+        # 4. After migration: plan_rules returns [] for t_ep, doctor reports state='ok', and re-run is idempotent.
+        cards_after = self.df.plan_cards(slug, "t_ep")
+        self.assertEqual(self.df.plan_rules(slug, "t_ep", cards_after), [])
+
+        buf2 = io.StringIO()
+        with redirect_stdout(buf2):
+            try:
+                self.df.cmd_repo_doctor(argparse.Namespace(slug=slug))
+            except SystemExit:
+                pass
+        doc_after = json.loads(buf2.getvalue())
+        self.assertEqual(doc_after["state"], "ok")
+        self.assertEqual(doc_after["actions"], [])
+
+        res2 = self.df.bind_project(slug)
+        self.assertEqual(res2["actions"], [])
+        self.assertEqual(res2["migrated_cards"], [])
 
 
 class StaleAnswerAndCapabilityReadbackTests(unittest.TestCase):
@@ -1104,6 +1251,172 @@ class DeliveryGateAndNoHardcodingTests(unittest.TestCase):
                         df.cmd_ship_merge(argparse.Namespace(board=board, pr=7, epic="", card="", no_merge=False))
                     self.assertEqual(cm.exception.code, 6)
                     self.assertFalse(json.loads(buf.getvalue())["merged"])
+
+
+class BindMigrateAndPlanRuleRegistryTests(unittest.TestCase):
+    """Tests for PLAN_RULE_REGISTRY, operator_escalate routing in open_plan_adj,
+    duplicate blocked-ADJ suppression, fail-closed stale-task detection, and static lint."""
+
+    def test_outside_project_escalates_directly_to_needs_input_without_spawning_adj_and_dedups(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            df = _load_df(root)
+            slug = "svc-alpha"
+            bound_dir = root / "bound-repo"
+            legacy_dir = df.BOARDS / slug / "repo"
+            bound_dir.mkdir(parents=True, exist_ok=True)
+            legacy_dir.mkdir(parents=True, exist_ok=True)
+            df.save_state({
+                slug: {"slug": slug, "repo": "acme/svc-alpha", "path": str(bound_dir), "port": 19300, "contract": True},
+            })
+
+            epic_body = (
+                "## 驗收\n"
+                "- AC-1 [cli] 正常情境\n"
+                "  - S1: 測試\n"
+                "    - Given: 條件\n"
+                "    - When: 動作\n"
+                "    - Then: 結果\n"
+            )
+            cards = {
+                "t_ep01": {
+                    "id": "t_ep01",
+                    "title": "[EPIC] alpha",
+                    "body": epic_body,
+                    "status": "todo",
+                    "block_kind": None,
+                    "assignee": "orchestrator",
+                    "workspace_kind": "dir",
+                    "workspace_path": str(legacy_dir),
+                    "parents": [],
+                    "children": [],
+                },
+            }
+
+            findings = df.plan_rule_findings(slug, "t_ep01", cards)
+            self.assertEqual([f["code"] for f in findings], ["outside_project"])
+            self.assertEqual(findings[0]["owner"], "operator")
+            self.assertEqual(findings[0]["repair_mode"], "operator_escalate")
+
+            run_calls: list[list[str]] = []
+            escalations: list[tuple[str, str, str]] = []
+
+            def fake_run(cmd, *a, **kw):
+                run_calls.append(list(cmd))
+                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+            def fake_mark(board, epic, reason, **kw):
+                escalations.append((board, epic, reason))
+                return 42, False
+
+            df.run = fake_run
+            df.mark_plan_needs_input = fake_mark
+
+            st: dict = {}
+            rules = [f["message"] for f in findings]
+            handler, retry = df.open_plan_adj(slug, "t_ep01", cards, rules, st, findings=findings)
+            self.assertEqual((handler, retry), ("user", False))
+            # Never spawns [ADJ] 計畫規則修正.
+            self.assertEqual(run_calls, [])
+            self.assertEqual(len(escalations), 1)
+            self.assertIn(f"devflow repo bind {slug}", escalations[0][2])
+            self.assertEqual(cards["t_ep01"]["status"], "blocked")
+            self.assertEqual(cards["t_ep01"]["block_kind"], "needs_input")
+            self.assertTrue(st["plan_adj"]["t_ep01"]["operator"])
+
+            # Repeated tick with same finding while EPIC is still waiting is idempotent (no second escalation, no ADJ).
+            handler2, retry2 = df.open_plan_adj(slug, "t_ep01", cards, rules, st)
+            self.assertEqual((handler2, retry2), (None, False))
+            self.assertEqual(run_calls, [])
+            self.assertEqual(len(escalations), 1)
+
+    def test_adj_findings_do_not_spawn_duplicate_when_identical_blocked_adj_waiting(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            df = _load_df(root)
+            slug = "svc-beta"
+            bound_dir = root / "bound-beta"
+            bound_dir.mkdir(parents=True, exist_ok=True)
+            df.save_state({
+                slug: {"slug": slug, "repo": "acme/svc-beta", "path": str(bound_dir), "port": 19301, "contract": True},
+            })
+
+            rules = ["t_dev1: completion_contract 應為 acme/svc-beta，現在是 local-only"]
+            body = df._plan_adj_body("t_ep02", rules)
+            cards = {
+                "t_ep02": {"id": "t_ep02", "title": "[EPIC] beta", "status": "todo", "parents": [], "children": []},
+                "t_adj1": {
+                    "id": "t_adj1",
+                    "title": "[ADJ] 計畫規則修正 t_ep02",
+                    "status": "blocked",
+                    "block_kind": "needs_input",
+                    "assignee": "orchestrator",
+                    "workspace_kind": "dir",
+                    "body": body,
+                    "parents": [],
+                    "children": [],
+                },
+            }
+
+            run_calls: list[list[str]] = []
+            df.run = lambda cmd, *a, **kw: (run_calls.append(list(cmd)) or subprocess.CompletedProcess(cmd, 0, "", ""))
+
+            st: dict = {}
+            res = df.open_plan_adj(slug, "t_ep02", cards, rules, st)
+            self.assertEqual(res, (None, False))
+            self.assertEqual(run_calls, [])
+            self.assertEqual(st["plan_adj"]["t_ep02"]["adj"], "t_adj1")
+
+    def test_list_stale_project_tasks_fails_closed_on_unrelated_external_path(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            boards = root / "boards"
+            slug = "svc-gamma"
+            db = boards / slug / "kanban.db"
+            db.parent.mkdir(parents=True, exist_ok=True)
+            legacy = str((boards / slug / "repo").resolve())
+            bound = str((root / "bound-gamma").resolve())
+            unrelated = str((root / "other-project").resolve())
+            with closing(sqlite3.connect(db)) as c:
+                c.execute(
+                    "CREATE TABLE tasks (id TEXT PRIMARY KEY, status TEXT, workspace_kind TEXT, workspace_path TEXT, project_id TEXT)"
+                )
+                c.executemany(
+                    "INSERT INTO tasks VALUES (?, ?, ?, ?, ?)",
+                    [
+                        ("t_legacy_path", "ready", "dir", legacy, "proj-new"),
+                        ("t_archived_proj", "todo", "dir", bound, "proj-old"),
+                        ("t_unrelated", "ready", "dir", unrelated, "proj-new"),
+                        ("t_done_legacy", "done", "dir", legacy, "proj-old"),
+                        ("t_arch_legacy", "archived", "dir", legacy, "proj-old"),
+                        ("t_clean", "ready", "dir", bound, "proj-new"),
+                    ],
+                )
+                c.commit()
+
+            df = _load_df(root)
+            plans = df.kanban_adapter.list_stale_project_tasks(
+                boards,
+                slug,
+                target_path=str(bound),
+                target_project_id="proj-new",
+                legacy_paths={str(legacy)},
+                archived_project_ids={"proj-old"},
+            )
+            ids = [p["id"] for p in plans]
+            self.assertEqual(ids, ["t_archived_proj", "t_legacy_path"])
+            by_id = {p["id"]: p for p in plans}
+            self.assertEqual(by_id["t_legacy_path"]["new_workspace_path"], bound)
+            self.assertEqual(by_id["t_archived_proj"]["new_project_id"], "proj-new")
+
+    def test_plan_rule_registry_lint_and_no_hardcoding_pass(self) -> None:
+        tests_dir = str(Path(__file__).resolve().parent)
+        if tests_dir not in sys.path:
+            sys.path.insert(0, tests_dir)
+        import lint_plan_rules
+
+        self.assertEqual(lint_plan_rules.check_plan_rule_registry(), [])
+        self.assertEqual(lint_plan_rules.check_no_hardcoded_identifiers(), [])
 
 
 if __name__ == "__main__":
