@@ -1002,7 +1002,7 @@ class RouteQuestions(unittest.TestCase):
         self.assertEqual(len(created), 2)
         # Once the 2nd plan-repair [ADJ] also completes (`done`) without resolving (still without clearing st["plans"]),
         # the next tick_board escalates to a durable needs_input block on the EPIC instead of silently caching.
-        self.board.card("t_ep01", "[EPIC] e", status="todo", assignee="orchestrator")
+        self.board.card("t_ep01", "[EPIC] e", status="ready", assignee="orchestrator")
         plan["t_adj00002"]["status"] = "done"
         self.assertFalse(self.df.tick_board("b", self.st))
         self.assertEqual(len(created), 2)

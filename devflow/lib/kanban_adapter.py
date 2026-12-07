@@ -283,7 +283,14 @@ def edit_task_body(hermes_py: str, boards_dir: Path, board: str, tid: str, body:
 
 
 def mark_plan_needs_input(
-    run_fn: Callable, hermes_py: str, boards_dir: Path, board: str, epic: str, reason: str,
+    run_fn: Callable,
+    hermes_py: str,
+    boards_dir: Path,
+    board: str,
+    epic: str,
+    reason: str,
+    *,
+    supersede_event_id: int | None = None,
 ) -> tuple[int | None, bool]:
     db = boards_dir / board / "kanban.db"
     code = (
@@ -292,22 +299,35 @@ def mark_plan_needs_input(
         "from hermes_cli import kanban_db_connect as k, kanban_db as kb\n"
         "c = k.connect(Path(sys.argv[1]))\n"
         "try:\n"
-        "    with kb.write_txn(c):\n"
-        "        cur = c.execute(\n"
-        "            \"UPDATE tasks SET status = CASE WHEN status IN ('todo', 'ready', 'scheduled') THEN 'blocked' ELSE status END, \"\n"
-        "            \"block_kind = 'needs_input' WHERE id = ? AND status NOT IN ('done', 'archived')\",\n"
-        "            (sys.argv[2],),\n"
-        "        )\n"
-        "        eid = None\n"
-        "        if cur.rowcount == 1:\n"
-        "            kb._append_event(c, sys.argv[2], 'blocked', {'kind': 'needs_input', 'reason': sys.argv[3]})\n"
-        "            eid = c.execute('SELECT last_insert_rowid()').fetchone()[0]\n"
+        "    tid, reason, sup_raw = sys.argv[2], sys.argv[3], sys.argv[4]\n"
+        "    sup_id = int(sup_raw) if sup_raw else None\n"
+        "    eid = None\n"
+        "    if sup_id is not None:\n"
+        "        with kb.write_txn(c):\n"
+        "            trow = c.execute('SELECT status, block_kind FROM tasks WHERE id = ?', (tid,)).fetchone()\n"
+        "            lrow = c.execute(\n"
+        "                \"SELECT id FROM task_events WHERE task_id = ? AND kind IN ('blocked', 'triaged', 'block_loop_detected') \"\n"
+        "                \"ORDER BY id DESC LIMIT 1\",\n"
+        "                (tid,),\n"
+        "            ).fetchone()\n"
+        "            if trow and trow[0] == 'blocked' and trow[1] == 'needs_input' and lrow and int(lrow[0]) == sup_id:\n"
+        "                kb._append_event(c, tid, 'blocked', {'kind': 'needs_input', 'reason': reason, 'supersedes_event_id': sup_id})\n"
+        "                eid = c.execute('SELECT last_insert_rowid()').fetchone()[0]\n"
+        "    else:\n"
+        "        ok = kb.block_task(c, tid, reason=reason, kind='needs_input')\n"
+        "        if ok:\n"
+        "            row = c.execute(\n"
+        "                \"SELECT id FROM task_events WHERE task_id = ? AND kind IN ('blocked', 'triaged', 'block_loop_detected') \"\n"
+        "                \"ORDER BY id DESC LIMIT 1\",\n"
+        "                (tid,),\n"
+        "            ).fetchone()\n"
+        "            eid = row[0] if row else None\n"
         "    print(eid if eid is not None else 0)\n"
         "finally:\n"
         "    c.close()\n"
     )
     try:
-        eid = _native_write(run_fn, hermes_py, code, db, epic, reason)
+        eid = _native_write(run_fn, hermes_py, code, db, epic, reason, str(supersede_event_id or ""))
     except RuntimeError as err:
         print(f"devflow: plan escalation failed: {err}", file=sys.stderr)
         return None, True

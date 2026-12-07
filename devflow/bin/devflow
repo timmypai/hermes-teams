@@ -273,6 +273,88 @@ def board_exists(slug: str) -> bool:
     return (BOARDS / slug / "board.json").exists()
 
 
+def _bootstrap_handoff(
+    slug: str,
+    repo: str,
+    branch: str,
+    deploy: list[dict],
+    *,
+    contract: dict | None = None,
+    std_delivery: dict | None = None,
+    gh_verified: bool = True,
+) -> dict:
+    """Compute prerequisite readback and controlled bootstrap handoff steps for a repo.
+    Normal PR card delivery is allowed ONLY after all prerequisites read back complete."""
+    missing: list[str] = []
+    if not gh_verified:
+        missing.append("github-accounts: GitHub 帳號未驗證")
+    for item in deploy:
+        if not item.get("ok"):
+            detail = (item.get("detail") or "").strip()
+            missing.append(f"{item['id']}: {detail}" if detail else item["id"])
+    if isinstance(contract, dict) and not contract.get("contract"):
+        note = (contract.get("contract_note") or "初始契約與 ruleset 未完成").strip()
+        if not any(m.startswith("ci-required:") for m in missing):
+            missing.append(f"contract: {note}")
+    if isinstance(std_delivery, dict) and not std_delivery.get("ok"):
+        findings = "; ".join(std_delivery.get("findings") or []) or "標準交付檔未齊全"
+        missing.append(f"standard-delivery: {findings}")
+
+    delivery_allowed = len(missing) == 0
+    if delivery_allowed:
+        return {
+            "delivery_allowed": True,
+            "bootstrap": {
+                "required": False,
+                "missing_prerequisites": [],
+                "handoff_steps": [],
+            },
+        }
+    steps = [
+        f"1. 由授權操作者在目標工作區執行 `devflow contract {slug} <path>` 產生並檢視初始契約檔，經人工檢核後提交至 `{branch}`（不可直接派發 PR 卡片或自動合併）。",
+        f"2. 由具備 repo admin 權限之授權者執行 `devflow repo protect {slug}` 設定並回讀分支保護與 required checks ruleset。",
+        f"3. 重新執行 `devflow repo doctor {slug}` 確認所有前置條件回讀完成（`delivery_allowed: true`）後，才可啟動正常 PR 交付流程。",
+    ]
+    return {
+        "delivery_allowed": False,
+        "bootstrap": {
+            "required": True,
+            "missing_prerequisites": missing,
+            "handoff_steps": steps,
+            "forbid_direct_pr_dispatch": True,
+            "forbid_auto_merge": True,
+        },
+    }
+
+
+def _find_target_project(target: str) -> dict | None:
+    for p in root_projects():
+        if p["id"] == target or p["slug"] == target:
+            return p
+    return None
+
+
+def _validate_project_folder(folder: str, expected_repo: str) -> str | None:
+    """Return a stop-problem description if `folder` has a mismatched git remote or is a
+    non-empty non-git directory; otherwise None."""
+    p = Path(folder)
+    if not p.exists():
+        return None
+    if (p / ".git").exists():
+        actual = folder_repo(str(p))
+        if actual != expected_repo.lower():
+            return f"目錄 {str(p)!r} 的 git remote ({actual or '無'}) 與目標 repo {expected_repo!r} 不符"
+        return None
+    if p.is_dir():
+        try:
+            has_entries = any(p.iterdir())
+        except OSError:
+            has_entries = True
+        if has_entries:
+            return f"目錄 {str(p)!r} 是非空的非 git 目錄，停止綁定以避免覆寫現有檔案"
+    return None
+
+
 def cmd_repo_add(a) -> None:
     repo = a.repo.strip().removeprefix("https://github.com/").removesuffix(".git").strip("/")
     if repo.count("/") != 1:
@@ -284,14 +366,36 @@ def cmd_repo_add(a) -> None:
     info = gh_json(["repo", "view", repo, "--json", "nameWithOwner,defaultBranchRef,isPrivate,url"], gh="builder")
     repo = info["nameWithOwner"]
     default_branch = (info.get("defaultBranchRef") or {}).get("name") or "main"
+    target_project = getattr(a, "project", None) or None
 
     with locked("repos"):
         state = load_state()
         existing = next((e for e in state.values() if e["repo"].lower() == repo.lower()), None)
         slug = existing["slug"] if existing else (a.slug or slug_for(repo))
         used = {e["port"] for e in state.values()}
-        port = existing["port"] if existing else next(p for p in range(PORT_BASE, PORT_BASE + 900) if p not in used)
-        path = BOARDS / slug / "repo"
+        req_port = getattr(a, "port", None)
+        port = existing["port"] if existing else (req_port if req_port else next(p for p in range(PORT_BASE, PORT_BASE + 900) if p not in used))
+        if target_project:
+            tp = _find_target_project(target_project)
+            if tp is None:
+                die(f"專案綁定停止（未做任何變更）：找不到指定專案 {target_project!r}")
+            pre_problems: list[str] = []
+            if f_err := _validate_project_folder(tp["primary_path"], repo):
+                pre_problems.append(f_err)
+            if tp["board_slug"] not in (None, "", slug):
+                pre_problems.append(f"專案 {tp['slug']} 已綁看板 {tp['board_slug']!r}")
+            bpid = board_project_id(slug)
+            if bpid not in (None, tp["id"]):
+                pre_problems.append(f"看板 project_id={bpid} 與指定專案 {tp['id']} 不符")
+            if others := boards_bound_to(tp["id"], skip=slug):
+                pre_problems.append(f"專案 {tp['slug']} 已被其他看板指向：{', '.join(others)}")
+            if pre_problems:
+                die("專案綁定停止（未做任何變更）：" + "；".join(pre_problems))
+            path = Path(tp["primary_path"])
+        elif existing and existing.get("path") and Path(existing["path"]).exists():
+            path = Path(existing["path"])
+        else:
+            path = BOARDS / slug / "repo"
         if not board_exists(slug):
             run([HERMES, "kanban", "boards", "create", slug, "--name", repo,
                  "--description", f"devflow board for {repo}"])
@@ -309,10 +413,10 @@ def cmd_repo_add(a) -> None:
                        "default_branch": default_branch, "private": info.get("isPrivate"),
                        "added_at": existing.get("added_at") if existing else int(time.time())}
         save_state(state)
-    project = bind_project(slug)
+    project = bind_project(slug, target_project=target_project)
     contract = protect_repo(slug)
     fork = require_fork_approval(repo)
-    if a.no_runner:
+    if getattr(a, "no_runner", False):
         runner = "skipped (--no-runner)"
     elif has_devflow_runner(repo):
         runner = "already registered"
@@ -326,8 +430,10 @@ def cmd_repo_add(a) -> None:
                 runner = "registered"
                 break
     deploy = deploy_readiness(slug)
+    handoff = _bootstrap_handoff(slug, repo, default_branch, deploy, contract=contract)
     print(json.dumps({**entry(slug), **contract, "project": project, "notes": notes, "fork_approval": fork,
-                      "runner": runner, "deploy_ready": all(i["ok"] for i in deploy), "deploy": deploy},
+                      "runner": runner, "deploy_ready": all(i["ok"] for i in deploy), "deploy": deploy,
+                      **handoff},
                      ensure_ascii=False, indent=2))
 
 
@@ -389,12 +495,45 @@ def set_board_project(slug: str, project_id: str) -> None:
     kanban_adapter.set_board_project(run, HERMES_PY, slug, project_id)
 
 
-def binding_plan(slug: str) -> tuple[dict | None, list[str], list[str]]:
+def board_default_workdir(slug: str) -> str | None:
+    meta = BOARDS / slug / "board.json"
+    return (json.loads(meta.read_text()).get("default_workdir") or None) if meta.exists() else None
+
+
+def binding_plan(slug: str, *, target_project: str | None = None) -> tuple[dict | None, list[str], list[str]]:
     """(project, actions to take, problems). Problems mean: change nothing, a person decides."""
     e = entry(slug)
     path, repo = str(Path(e["path"])), e["repo"].lower()
     board_pid = board_project_id(slug)
+    board_wd = board_default_workdir(slug)
     projects = root_projects()
+    if target_project:
+        p = next((pr for pr in projects if pr["id"] == target_project or pr["slug"] == target_project), None)
+        if p is None:
+            return None, [], [f"找不到指定專案 {target_project!r}"]
+        problems = []
+        if f_err := _validate_project_folder(p["primary_path"], e["repo"]):
+            problems.append(f_err)
+        if p["board_slug"] not in (None, "", slug):
+            problems.append(f"專案 {p['slug']} 已綁看板 {p['board_slug']!r}")
+        if board_pid not in (None, p["id"]):
+            problems.append(f"看板 project_id={board_pid} 與專案 {p['id']} 不符")
+        if others := boards_bound_to(p["id"], skip=slug):
+            problems.append(f"專案 {p['slug']} 已被其他看板指向：{', '.join(others)}")
+        if problems:
+            return p, [], problems
+        target_path = str(Path(p["primary_path"]))
+        actions = [
+            a for a, missing in (
+                ("align-path", path != target_path),
+                ("set-workdir", board_wd is not None and str(Path(board_wd)) != target_path),
+                ("bind-board", p["board_slug"] != slug),
+                ("set-board-project", board_pid != p["id"]),
+            )
+            if missing
+        ]
+        return p, actions, []
+
     matches = [p for p in projects
                if p["board_slug"] == slug or p["id"] == board_pid
                or path in p["folders"] or any(folder_repo(f) == repo for f in p["folders"])]
@@ -403,9 +542,13 @@ def binding_plan(slug: str) -> tuple[dict | None, list[str], list[str]]:
     if not matches:
         if board_pid:
             return None, [], [f"看板 project_id={board_pid} 不是有效的現役專案"]
+        if f_err := _validate_project_folder(path, e["repo"]):
+            return None, [], [f_err]
         return None, ["create"], []
     p = matches[0]
     problems = []
+    if f_err := _validate_project_folder(p["primary_path"], e["repo"]):
+        problems.append(f_err)
     if p["primary_path"] != path:
         problems.append(f"專案 {p['slug']} 的主路徑 {p['primary_path']!r} 不是 devflow clone {path!r}")
     if p["board_slug"] not in (None, "", slug):
@@ -421,31 +564,57 @@ def binding_plan(slug: str) -> tuple[dict | None, list[str], list[str]]:
     return p, actions, []
 
 
-def bind_project(slug: str) -> dict:
+def bind_project(slug: str, *, target_project: str | None = None) -> dict:
     """Match or create the root-profile project for a devflow board and write both links. Idempotent.
     Never moves an existing project's primary path or steals a binding; those stop with a reason."""
     e = entry(slug)
-    project, actions, problems = binding_plan(slug)
+    project, actions, problems = binding_plan(slug, target_project=target_project)
     if problems:
         die("專案綁定停止（未做任何變更）：" + "；".join(problems))
-    if "create" in actions:
-        create_project(slug, e["repo"], str(Path(e["path"])))
-        project, actions, problems = binding_plan(slug)
-        if problems or project is None:
-            die("建立專案後仍無法綁定：" + "；".join(problems or ["找不到新專案"]))
-        actions = ["create", *actions]
-    if "bind-board" in actions:
-        bind_board(project["slug"], slug)
-    if "set-board-project" in actions:
-        set_board_project(slug, project["id"])
-    _, left, problems = binding_plan(slug)
+    completed: list[str] = []
+    try:
+        if "create" in actions:
+            create_project(slug, e["repo"], str(Path(e["path"])))
+            completed.append("create")
+            project, actions, problems = binding_plan(slug)
+            if problems or project is None:
+                die("建立專案後仍無法綁定：" + "；".join(problems or ["找不到新專案"]))
+            actions = ["create", *actions]
+        if "align-path" in actions:
+            with locked("repos"):
+                st = load_state()
+                if slug in st:
+                    st[slug]["path"] = str(Path(project["primary_path"]))
+                    save_state(st)
+            completed.append("align-path")
+        if "set-workdir" in actions:
+            run([HERMES, "kanban", "boards", "set-default-workdir", slug, str(Path(project["primary_path"]))])
+            completed.append("set-workdir")
+        if "bind-board" in actions:
+            bind_board(project["slug"], slug)
+            completed.append("bind-board")
+        if "set-board-project" in actions:
+            set_board_project(slug, project["id"])
+            completed.append("set-board-project")
+    except SystemExit:
+        raise
+    except Exception as err:
+        _, left, rem_problems = binding_plan(slug, target_project=target_project)
+        die(
+            f"綁定寫入失敗（{err}）；已完成：{completed or ['無']}；未完成：{left or ['無']}"
+            + (f"；問題：{rem_problems}" if rem_problems else "")
+        )
+    _, left, problems = binding_plan(slug, target_project=target_project)
     if left or problems:
-        die(f"綁定寫入後驗證失敗：未完成 {left}，問題 {problems}")
-    return {"id": project["id"], "slug": project["slug"], "actions": actions}
+        die(f"綁定寫入後驗證失敗：已完成 {completed}，未完成 {left}，問題 {problems}")
+    return {"id": project["id"], "slug": project["slug"], "primary_path": project["primary_path"],
+            "actions": actions, "completed": completed}
 
 
 def cmd_repo_bind(a) -> None:
-    print(json.dumps({"slug": entry(a.slug)["slug"], "project": bind_project(entry(a.slug)["slug"])},
+    slug = entry(a.slug)["slug"]
+    target_project = getattr(a, "project", None) or None
+    print(json.dumps({"slug": slug, "project": bind_project(slug, target_project=target_project)},
                      ensure_ascii=False))
 
 
@@ -476,13 +645,18 @@ def cmd_repo_doctor(a) -> None:
                             "findings": ["缺少 kit 範本或 repo config，無法查核"]}
         agents_warnings = prompt_audit.scan_repo_agents_conflicts(repo_dir)
         agents_errors = [w for w in agents_warnings if w.get("severity") == "error"]
+        handoff = _bootstrap_handoff(
+            slug, e["repo"], e["default_branch"], deploy,
+            std_delivery=std_delivery, gh_verified=gh_verified,
+        )
         bad |= state != "ok" or not ready or not std_delivery["ok"] or bool(agents_errors)
         print(json.dumps({"slug": slug, "state": state, "project": project and project["id"],
                           "actions": actions, "problems": problems, "deploy_ready": ready, "deploy": deploy,
                           "standard_delivery": std_delivery,
                           "agents_md_warnings": agents_warnings,
                           "merge_method": merge_method, "judgment_github_role": "reviewer",
-                          "github_accounts_verified": gh_verified},
+                          "github_accounts_verified": gh_verified,
+                          **handoff},
                          ensure_ascii=False))
     if bad:
         sys.exit(1)
@@ -857,7 +1031,7 @@ def deploy_readiness(slug: str) -> list[dict]:
         need += [".devflow/deploy.sh", ".github/workflows/deploy.yml"]
     missing = [p for p in need if p not in paths]
     item("contract-files", not missing,
-         f"{branch} 缺 {', '.join(missing)}：在 [OPS] worktree 跑 devflow contract {slug} . 補齊後走 PR")
+         f"{branch} 缺 {', '.join(missing)}：尚未完成初始契約，請由授權者執行 devflow contract {slug} . 補齊並完成 bootstrap 交接後再回讀（不可直接派發 PR 卡片或自動合併）")
     if cfg_text is not None:
         port = cfg.get("DEVFLOW_PORT")
         shared = [s for s, x in load_state().items() if s != slug and x["port"] == e["port"]]
@@ -2174,7 +2348,29 @@ def plan_questions(epic_body: str | None) -> list[tuple[str, str]]:
     return PLAN_QUESTIONS + ([BEYOND_SAID] if SAID_RE.search(epic_body or "") else [])
 
 
-def plan_risks(epic: str, cards: dict[str, dict], questions: list[tuple[str, str]]) -> tuple[dict[str, float], str]:
+def _extract_concrete_reason(name: str, ans: dict, question_prompt: str) -> str:
+    """Return a concrete model-supplied reason for a flagged predicate, or empty string if none
+    (never treating the generic category prompt or empty boilerplate as a concrete reason)."""
+    raw = ""
+    for key in ("reason", "reasoning", "explanation", "justification", "detail", "details"):
+        val = ans.get(key)
+        if isinstance(val, str) and val.strip():
+            raw = val.strip()
+            break
+    if not raw:
+        return ""
+    norm_raw = re.sub(r"\s+", " ", raw).strip().lower()
+    norm_q = re.sub(r"\s+", " ", question_prompt).strip().lower()
+    if norm_raw == norm_q or (len(norm_q) >= 24 and norm_raw in norm_q) or (len(norm_q) >= 24 and norm_q[:40] in norm_raw):
+        return ""
+    if norm_raw in ("yes", "true", "flagged", "high risk", "risk", "ok", "n/a", "none"):
+        return ""
+    return raw
+
+
+def _plan_risks_detailed(
+    epic: str, cards: dict[str, dict], questions: list[tuple[str, str]],
+) -> tuple[dict[str, float], dict[str, str], str]:
     plan = [{"id": t, "title": c["title"], "assignee": c["assignee"], "status": c["status"],
              "parents": c["parents"], "body": (c["body"] or "")[:2500]} for t, c in cards.items() if t != epic]
     content = [{"type": "input_text", "text": "Judge this development plan against the EPIC (the user's goal)."},
@@ -2186,8 +2382,15 @@ def plan_risks(epic: str, cards: dict[str, dict], questions: list[tuple[str, str
         if missing:
             raise DecisionsError(f"no probability for {', '.join(missing)}")
     except DecisionsError as err:
-        return {}, f"Decisions API 無法使用：{err}"
-    return {n: float(answers[n]["probability"]) for n, _ in questions}, ""
+        return {}, {}, f"Decisions API 無法使用：{err}"
+    probs = {n: float(answers[n]["probability"]) for n, _ in questions}
+    reasons = {n: _extract_concrete_reason(n, answers[n], q) for n, q in questions}
+    return probs, reasons, ""
+
+
+def plan_risks(epic: str, cards: dict[str, dict], questions: list[tuple[str, str]]) -> tuple[dict[str, float], str]:
+    probs, _, note = _plan_risks_detailed(epic, cards, questions)
+    return probs, note
 
 
 SHIP_PENDING = ("todo", "ready", "triage", "scheduled", "blocked")
@@ -2258,12 +2461,23 @@ def open_advisor_card(board: str, epic: str, cards: dict[str, dict], findings: l
 def _evaluate_plan_risks(epic: str, cards: dict[str, dict]) -> tuple[dict[str, float], str, dict[str, str], list[str]]:
     """Run Decisions risk predicates against `cards`, failing closed on Decisions errors."""
     questions = plan_questions(cards[epic]["body"])
-    risks, note = plan_risks(epic, cards, questions)
+    risks, reasons, note = _plan_risks_detailed(epic, cards, questions)
     if note:
         risk = {"unjudged": "Decisions API 無法使用（計畫風險未判定）"}
     else:
         flagged = {n for n, p in risks.items() if p >= DECISIONS["flag"]}
-        risk = {n: f"Decisions {n}：{q}" for n, q in questions if n in flagged}
+        risk = {}
+        for n, _ in questions:
+            if n not in flagged:
+                continue
+            concrete = (reasons.get(n) or "").strip()
+            if concrete:
+                risk[n] = f"Decisions {n}：{concrete}"
+            else:
+                risk[n] = (
+                    f"Decisions {n}：證據不足（模型未提供具體原因，僅回傳風險機率 {risks[n]:.2f}；"
+                    "未自動放行且未切換模型）"
+                )
     gating_texts = sorted({risk[n] for n in (*SHIP_GATING_RISKS, "unjudged") if n in risk})
     return risks, note, risk, gating_texts
 
@@ -2723,10 +2937,14 @@ def effective_plan_adj(adj_id: str | None, cards: dict[str, dict]) -> bool:
     return runnable_plan_adj([adj_id], cards) is not None or waiting(t)
 
 
-def mark_plan_needs_input(board: str, epic: str, reason: str) -> tuple[int | None, bool]:
+def mark_plan_needs_input(
+    board: str, epic: str, reason: str, *, supersede_event_id: int | None = None,
+) -> tuple[int | None, bool]:
     """Escalate unresolved actionable plan rules to a durable `needs_input` block on `epic` once
     plan-repair [ADJ] cards hit `ADJ_PER_CARD`, so the user is notified via `route_questions`/`pending`."""
-    return kanban_adapter.mark_plan_needs_input(run, HERMES_PY, BOARDS, board, epic, reason)
+    return kanban_adapter.mark_plan_needs_input(
+        run, HERMES_PY, BOARDS, board, epic, reason, supersede_event_id=supersede_event_id,
+    )
 
 
 PLAN_RISK_STATE = ROOT / "state" / "plan-risk.json"
@@ -2802,14 +3020,45 @@ def register_plan_risk_pending(board: str, epic: str, rhash: str, gating: list[s
         return rec
 
 
-def _plan_risk_question(board: str, epic: str, gating: list[str], rhash: str) -> str:
+def _extract_verbatim_and_acs(epic_body: str) -> tuple[str, list[str]]:
+    """Extract user's verbatim words (使用者原話) and AC list from an EPIC body for risk mapping."""
+    if not epic_body:
+        return "", []
+    verbatim = ""
+    sec_m = re.search(r"^##\s*使用者原話\s*\n(.*?)(?=^##\s|\Z)", epic_body, re.M | re.S)
+    if sec_m:
+        verbatim = " ".join(ln.strip() for ln in sec_m.group(1).splitlines() if ln.strip())[:240]
+    else:
+        line_m = re.search(r"使用者原話[:：]\s*(.+)", epic_body)
+        if line_m:
+            verbatim = line_m.group(1).strip()[:240]
+    acs = [f"{m.group(1)}: {m.group(2).strip()[:80]}" for m in AC_RE.finditer(epic_body)][:8]
+    return verbatim, acs
+
+
+def _plan_risk_question(board: str, epic: str, gating: list[str], rhash: str, *, epic_body: str = "") -> str:
     if any(g.startswith("Decisions API 無法使用") for g in gating):
         return f"問題：{epic} 的計畫風險未判定；請恢復指定的 Decisions 設定或服務後重新檢查。"
+    body = epic_body
+    if not body and (BOARDS / board / "kanban.db").exists():
+        with suppress(sqlite3.Error):
+            rows = board_rows(board, "SELECT body FROM tasks WHERE id = ?", (epic,))
+            if rows:
+                body = rows[0].get("body") or ""
+    verbatim, acs = _extract_verbatim_and_acs(body)
+    mapping_lines: list[str] = []
+    if verbatim:
+        mapping_lines.append(f"使用者原話對照：{verbatim}")
+    if acs:
+        mapping_lines.append(f"相關驗收條件：{'; '.join(acs)}")
+    mapping_block = ("\n".join(mapping_lines) + "\n") if mapping_lines else ""
+    concerns = "\n".join(f"- {g}" for g in gating)[:900]
     return (
         f"問題：{epic} 計畫偵測到高風險或超出範圍疑慮，要調整縮減還是核准繼續？"
         "選項：A 調整並縮減範圍 / B 明確核准目前計畫繼續（建議 A）\n"
-        f"背景：自動風險檢查發現：{'; '.join(gating)[:800]}\n"
-        f"計畫雜湊：{rhash}\n"
+        f"具體疑慮：\n{concerns}\n"
+        f"{mapping_block}"
+        f"計畫版本雜湊：{rhash}\n"
         "A：由 orchestrator 依你的指示刪除多餘卡片或縮小範圍（調整消除風險前維持暫停出貨）。\n"
         f"B：由操作者親自執行 `devflow approve-plan {board} {epic} --plan-hash {rhash}` 記錄核准。\n"
         "建議：先確認沒有多做未要求項目再決定。"
@@ -2859,16 +3108,34 @@ def _apply_plan_risk_needs_input(
     register_plan_risk_pending(board, epic, rhash, gating)
     epic_status = epic_card.get("status") or ""
     is_waiting = waiting(epic_card)
-    can_escalate = epic_status in ("todo", "ready", "scheduled", "blocked", "triage") and (
-        (not is_waiting) or _epic_waiting_on_plan_risk_gate(board, epic, prev_rec)
+    already_escalated_same_hash = (
+        esc_map.get(epic) == rhash
+        or (
+            isinstance(prev_rec, dict)
+            and prev_rec.get("rhash") == rhash
+            and prev_rec.get("question_event_id") is not None
+            and is_waiting
+        )
     )
+    can_supersede_own = (
+        is_waiting
+        and epic_status == "blocked"
+        and _epic_waiting_on_plan_risk_gate(board, epic, prev_rec)
+        and isinstance(prev_rec, dict)
+        and prev_rec.get("rhash") != rhash
+    )
+    can_escalate = (
+        (epic_status == "ready" or (epic_status == "blocked" and not epic_card.get("block_kind")))
+        and not is_waiting
+    ) or can_supersede_own
     risk_escalated = False
     retry = False
-    if esc_map.get(epic) != rhash and can_escalate:
-        bev, esc_failed = mark_plan_needs_input(board, epic, _plan_risk_question(board, epic, gating, rhash))
+    if not already_escalated_same_hash and can_escalate:
+        q_text = _plan_risk_question(board, epic, gating, rhash, epic_body=epic_card.get("body") or "")
+        sup_ev = block_event(board, epic) if can_supersede_own else None
+        bev, esc_failed = mark_plan_needs_input(board, epic, q_text, supersede_event_id=sup_ev)
         if bev is not None:
-            if epic_status in ("todo", "ready", "scheduled"):
-                cards[epic]["status"] = "blocked"
+            cards[epic]["status"] = "blocked"
             cards[epic]["block_kind"] = "needs_input"
             register_plan_risk_pending(board, epic, rhash, gating, question_event_id=bev)
             esc_map[epic] = rhash
@@ -3554,6 +3821,8 @@ def tick_board(board: str, st: dict) -> bool:
                         suffix.append(f"已建 {rep['advisor_card']}")
                     if risk_escalated:
                         suffix.append("高風險／範圍疑慮已轉 needs_input 並暫停待出貨 [SHIP] 等待使用者定錨")
+                    elif rep.get("gating_risks") and risk_mode == "needs_input":
+                        suffix.append("高風險／範圍疑慮已暫停待出貨 [SHIP] 等待使用者定錨")
                     if adj_id == "user":
                         suffix.append("已達 [ADJ] 修正上限，已轉 needs_input 通知使用者決定")
                     elif adj_id:
@@ -4348,6 +4617,51 @@ def _record_verbatim_answer_on_body(board: str, target_id: str, block_ev: int, t
     return kanban_adapter.edit_task_body(HERMES_PY, BOARDS, board, target_id, new_body)
 
 
+def _plan_cards_from_db(board: str, epic: str) -> dict[str, dict]:
+    """Read an EPIC and its linked plan cards directly from `kanban.db` for stale-plan verification."""
+    db = BOARDS / board / "kanban.db"
+    if not db.is_file():
+        return {}
+    try:
+        rows = board_rows(board, "SELECT id, title, body, status, block_kind FROM tasks")
+    except sqlite3.Error:
+        return {}
+    by_id = {
+        r["id"]: {
+            "id": r["id"],
+            "title": r.get("title") or "",
+            "body": r.get("body") or "",
+            "status": r.get("status") or "",
+            "block_kind": r.get("block_kind"),
+            "parents": [],
+            "children": [],
+        }
+        for r in rows
+    }
+    if epic not in by_id:
+        return {}
+    with suppress(sqlite3.Error):
+        for rel in board_rows(board, "SELECT parent_id, child_id FROM task_relations"):
+            p, ch = rel.get("parent_id"), rel.get("child_id")
+            if p in by_id and ch in by_id:
+                by_id[ch]["parents"].append(p)
+                by_id[p]["children"].append(ch)
+    # Collect connected component of epic (plus cards referencing `EPIC: <epic>`).
+    seen = {epic}
+    queue = [epic]
+    for tid, c in by_id.items():
+        if tid not in seen and re.search(rf"\bEPIC:\s*{re.escape(epic)}\b", c["body"]):
+            seen.add(tid)
+            queue.append(tid)
+    while queue:
+        cur = queue.pop()
+        for nxt in (*by_id[cur]["parents"], *by_id[cur]["children"]):
+            if nxt not in seen and nxt in by_id:
+                seen.add(nxt)
+                queue.append(nxt)
+    return {tid: by_id[tid] for tid in seen}
+
+
 def answer(
     board: str,
     task_id: str,
@@ -4375,6 +4689,39 @@ def answer(
             die(f"not applied: {task_id} no longer waits on question event {block_ev} "
                 f"(status {state}; events since: {', '.join(since) or 'none'}"
                 f"{f'; it now waits on question event {now}' if now else ''})")
+        pr_rec = load_plan_risk_state().get(plan_risk_key(board, task_id))
+        q_reason = block_reason(board, block_ev) or ""
+        q_hash_m = re.search(r"(?:--plan-hash\s+|計畫(?:版本)?雜湊[:：]\s*)([0-9a-zA-Z_-]{6,64})", q_reason)
+        q_hash = q_hash_m.group(1) if q_hash_m else ""
+        if isinstance(pr_rec, dict) and pr_rec.get("rhash"):
+            if q_hash and q_hash != pr_rec["rhash"]:
+                die(
+                    f"not applied: {task_id} plan version changed since question event {block_ev} "
+                    f"(question plan {q_hash[:12]} != current plan {pr_rec['rhash'][:12]}); "
+                    "re-check plan risk before answering"
+                )
+            if pr_rec.get("question_event_id") == block_ev and pr_rec.get("gating"):
+                cur_cards = _plan_cards_from_db(board, task_id)
+                if not cur_cards:
+                    try:
+                        cur_cards = plan_cards(board, task_id)
+                    except Exception:
+                        cur_cards = {}
+                if task_id in cur_cards:
+                    cur_rhash = plan_risk_fingerprint(task_id, cur_cards, pr_rec["gating"])
+                    if cur_rhash != (q_hash or pr_rec["rhash"]):
+                        die(
+                            f"not applied: {task_id} plan version changed since question event {block_ev} "
+                            f"(question plan {(q_hash or pr_rec['rhash'])[:12]} != current plan {cur_rhash[:12]}); "
+                            "re-check plan risk before answering"
+                        )
+        if rows and rows[0].get("block_kind") == "capability" and board in load_state():
+            missing_caps = [c for c in deploy_readiness(board) if not c.get("ok")]
+            if missing_caps:
+                die(
+                    f"not applied: {task_id} capability prerequisites still missing on readback "
+                    f"({', '.join(c['id'] for c in missing_caps)}); card stays blocked"
+                )
         scope_note = ""
         if add_scope:
             d = json.loads(kanban(board, "show", task_id, "--json"))
@@ -7642,7 +7989,8 @@ def main() -> None:
     repo = sub.add_parser("repo").add_subparsers(dest="sub", required=True)
     p = repo.add_parser("add", help="board + clone + access for OWNER/REPO")
     p.add_argument("repo"); p.add_argument("--create", action="store_true"); p.add_argument("--public", action="store_true")
-    p.add_argument("--slug"); p.add_argument("--no-runner", action="store_true", help="skip self-hosted runner request")
+    p.add_argument("--slug"); p.add_argument("--project", help="bind to an existing Desktop project ID or slug")
+    p.add_argument("--no-runner", action="store_true", help="skip self-hosted runner request")
     p.set_defaults(fn=cmd_repo_add)
     repo.add_parser("list", aliases=["ls"]).set_defaults(fn=cmd_repo_list)
     p = repo.add_parser("path"); p.add_argument("slug"); p.set_defaults(fn=cmd_repo_path)
@@ -7652,7 +8000,8 @@ def main() -> None:
     p = repo.add_parser("protect", help="require devflow-ci on the default branch (enables PR completion_contract)")
     p.add_argument("slug"); p.set_defaults(fn=cmd_repo_protect)
     p = repo.add_parser("bind", help="match or create the board's project and write both links (idempotent)")
-    p.add_argument("slug"); p.set_defaults(fn=cmd_repo_bind)
+    p.add_argument("slug"); p.add_argument("--project", help="bind to an existing Desktop project ID or slug")
+    p.set_defaults(fn=cmd_repo_bind)
     p = repo.add_parser("doctor", help="read-only: project <-> board <-> repo bindings and deploy readiness")
     p.add_argument("slug", nargs="?"); p.set_defaults(fn=cmd_repo_doctor)
     p = sub.add_parser("contract", help="copy missing devflow contract files into DIR (or --sync-standard to enforce canonical delivery)")

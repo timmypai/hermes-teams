@@ -23,6 +23,7 @@ NATIVE = {
     "test_goal_mode.Plan.test_repair_bodies_enables_goal_mode_in_place_for_pending_dev_ops",
     "test_pipeline.BinDevflowPipelineIntegration.test_stop_after_holds_ready_epic_gates_final_acceptance_and_blocks_worker_spoofing",
     "test_autonomy_hardening.ImmutableVerbatimUserDecisionsTests",
+    "test_onboarding_block_binding.NativePlanRiskAndRecurrenceTests",
 }
 LOCAL_REGRESSIONS = {
     "test_pipeline.BinDevflowPipelineIntegration.test_start_at_before_start_and_runtime_stop_gates",
