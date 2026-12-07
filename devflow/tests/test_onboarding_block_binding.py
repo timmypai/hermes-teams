@@ -12,6 +12,7 @@ import sqlite3
 import subprocess
 import tempfile
 import unittest
+from unittest import mock
 
 from test_judgment import KIT, load_devflow
 from test_kanban_writes import native_interpreter
@@ -380,15 +381,28 @@ class StaleAnswerAndCapabilityReadbackTests(unittest.TestCase):
     def tearDown(self) -> None:
         self.tmp.cleanup()
 
-    def _make_board_db(self, board: str, tasks: list[tuple[str, str, str, str, str | None]],
-                       events: list[tuple[int, str, str, str]]) -> Path:
+    def _make_board_db(
+        self,
+        board: str,
+        tasks: list[tuple[str, str, str, str, str | None]],
+        events: list[tuple[int, str, str, str]],
+        links: list[tuple[str, str]] | None = None,
+        *,
+        full_schema: bool = True,
+    ) -> Path:
         db = self.df.BOARDS / board / "kanban.db"
         db.parent.mkdir(parents=True, exist_ok=True)
+        extra_cols = (
+            ", workspace_kind TEXT DEFAULT 'dir', workspace_path TEXT DEFAULT '', "
+            "completion_contract TEXT DEFAULT '', created_by TEXT DEFAULT '', "
+            "result TEXT DEFAULT '', goal_mode INTEGER DEFAULT 0"
+            if full_schema else ""
+        )
         with closing(sqlite3.connect(db)) as c, c:
-            c.executescript("""
+            c.executescript(f"""
                 CREATE TABLE tasks (
                     id TEXT PRIMARY KEY, title TEXT, body TEXT, status TEXT, block_kind TEXT,
-                    assignee TEXT DEFAULT 'orchestrator', created_at INTEGER DEFAULT 1000
+                    assignee TEXT DEFAULT 'orchestrator', created_at INTEGER DEFAULT 1000{extra_cols}
                 );
                 CREATE TABLE task_links (parent_id TEXT, child_id TEXT);
                 CREATE TABLE task_events (
@@ -397,6 +411,8 @@ class StaleAnswerAndCapabilityReadbackTests(unittest.TestCase):
             """)
             c.executemany("INSERT INTO tasks(id, title, body, status, block_kind) VALUES (?,?,?,?,?)", tasks)
             c.executemany("INSERT INTO task_events(id, task_id, kind, payload) VALUES (?,?,?,?)", events)
+            if links:
+                c.executemany("INSERT INTO task_links(parent_id, child_id) VALUES (?,?)", links)
         return db
 
     def test_answer_to_older_question_after_new_question_fails_without_resuming(self) -> None:
@@ -490,27 +506,46 @@ class StaleAnswerAndCapabilityReadbackTests(unittest.TestCase):
             "slug": board, "repo": repo, "path": str(self.root / "rp"), "port": 19003, "default_branch": "main",
             "github": {"dev": "dev-acct", "reviewer": "rev-acct"},
         }})
-        rhash = "abcdef123456"
+        db = self._make_board_db(
+            board,
+            [
+                ("t_ep", "[EPIC] e", "## 驗收\n- AC-1 [cli] ok\n", "blocked", "needs_input"),
+                ("t_dev", "[DEV] d", "覆蓋：AC-1\n", "todo", None),
+                ("t_sh", "[SHIP] s", "覆蓋：AC-1\n", "todo", None),
+            ],
+            [],
+            links=[("t_dev", "t_sh"), ("t_sh", "t_ep")],
+        )
+        rhash = self.df.plan_risk_fingerprint("t_ep", self.df.plan_cards(board, "t_ep"), ["scope_creep"])
         reason = (
             f"問題：自動計畫風險檢查發現以下疑慮（計畫雜湊：{rhash}）。\n"
             f"選項：\nA. 退回重規劃\nB. devflow approve-plan {board} t_ep --plan-hash {rhash}"
         )
-        self._make_board_db(
-            board,
-            [("t_ep", "[EPIC] e", "## 驗收\n- AC-1 [cli] ok\n", "blocked", "needs_input")],
-            [(40, "t_ep", "blocked", json.dumps({"kind": "needs_input", "reason": reason}))],
-        )
+        with closing(sqlite3.connect(db)) as c, c:
+            c.execute(
+                "INSERT INTO task_events(id, task_id, kind, payload) VALUES (?,?,?,?)",
+                (40, "t_ep", "blocked", json.dumps({"kind": "needs_input", "reason": reason})),
+            )
         self.df.save_plan_risk_state({
-            f"{board}:t_ep": {
+            self.df.plan_risk_key(board, "t_ep"): {
                 "status": "pending", "rhash": rhash, "gating": ["scope_creep"], "question_event_id": 40,
             }
         })
-        self.df.resume = lambda *a, **kw: None
-        self.df.kanban = lambda *a, **kw: ""
-        self.df._live_plan_risk_hash = lambda b, e, rec: rhash
 
-        # User answers A (replan) — does NOT approve risk.
-        self.df.answer(board, "t_ep", 40, "A 退回重規劃", "App 對話")
+        def fake_resume(b, tid, *a, **kw):
+            with closing(sqlite3.connect(db)) as c, c:
+                c.execute("UPDATE tasks SET status = 'ready', block_kind = NULL WHERE id = ?", (tid,))
+            return "resumed"
+
+        self.df.resume = fake_resume
+        self.df.kanban = lambda *a, **kw: ""
+
+        # User answers A (replan) — transitions t_ep out of blocked, does NOT approve risk.
+        res = self.df.answer(board, "t_ep", 40, "A 退回重規劃", "App 對話")
+        self.assertEqual(res, "resumed")
+        with closing(sqlite3.connect(db)) as c:
+            status, bkind = c.execute("SELECT status, block_kind FROM tasks WHERE id = 't_ep'").fetchone()
+        self.assertEqual((status, bkind), ("ready", None))
 
         # ship merge MUST still report unmerged (exit 7) while risk is unresolved.
         self.df.deploy_readiness = lambda s: []
@@ -537,6 +572,87 @@ class StaleAnswerAndCapabilityReadbackTests(unittest.TestCase):
         out = json.loads(buf.getvalue())
         self.assertFalse(out["merged"])
         self.assertTrue(out["plan_risk_blocked"])
+
+    def test_valid_answer_with_task_links_succeeds_while_changed_plan_or_older_event_fails(self) -> None:
+        for full_schema in (True, False):
+            board = f"b-links-{'full' if full_schema else 'min'}"
+            tasks = [
+                ("t_ep", "[EPIC] e", "## 驗收\n- AC-1 [cli] ok\n", "blocked", "needs_input"),
+                ("t_dev", "[DEV] d", "覆蓋：AC-1\n", "todo", None),
+                ("t_sh", "[SHIP] s", "覆蓋：AC-1\n", "todo", None),
+                ("t_arch", "[DEV] old", "覆蓋：AC-1\n", "archived", None),
+                ("t_other", "[EPIC] other", "unrelated\n", "todo", None),
+            ]
+            links = [
+                ("t_dev", "t_sh"),
+                ("t_sh", "t_ep"),
+                ("t_arch", "t_sh"),
+                ("t_other", "t_ep"),
+            ]
+            db = self._make_board_db(board, tasks, [], links=links, full_schema=full_schema)
+            cards = self.df.plan_cards(board, "t_ep") if full_schema else self.df._plan_cards_from_db(board, "t_ep")
+            self.assertEqual(set(cards.keys()), {"t_ep", "t_dev", "t_sh"})
+            self.assertEqual(cards["t_sh"]["parents"], ["t_dev"])
+            self.assertEqual(cards["t_ep"]["parents"], ["t_sh"])
+
+            rhash = self.df.plan_risk_fingerprint("t_ep", cards, ["scope_creep"])
+            reason = (
+                f"問題：自動計畫風險檢查發現以下疑慮（計畫雜湊：{rhash}）。\n"
+                f"選項：\nA. 退回重規劃\nB. devflow approve-plan {board} t_ep --plan-hash {rhash}"
+            )
+            with closing(sqlite3.connect(db)) as c, c:
+                c.executemany(
+                    "INSERT INTO task_events(id, task_id, kind, payload) VALUES (?,?,?,?)",
+                    [
+                        (50, "t_ep", "blocked", json.dumps({"kind": "needs_input", "reason": "older question"})),
+                        (60, "t_ep", "blocked", json.dumps({"kind": "needs_input", "reason": reason})),
+                    ],
+                )
+            self.df.save_plan_risk_state({
+                self.df.plan_risk_key(board, "t_ep"): {
+                    "status": "pending", "rhash": rhash, "gating": ["scope_creep"], "question_event_id": 60,
+                }
+            })
+
+            resumed: list[str] = []
+
+            def fake_resume(b, tid, *a, **kw):
+                resumed.append(tid)
+                with closing(sqlite3.connect(db)) as c, c:
+                    c.execute("UPDATE tasks SET status = 'ready', block_kind = NULL WHERE id = ?", (tid,))
+                return "resumed"
+
+            self.df.resume = fake_resume
+            self.df.kanban = lambda *a, **kw: ""
+
+            # 1) Older event (50) fails without resuming.
+            with self.assertRaises(SystemExit) as cm_old:
+                self.df.cmd_answer(argparse.Namespace(
+                    slug=board, task="t_ep", event=50, text="A", where="App 對話", add_scope=[],
+                ))
+            self.assertNotEqual(cm_old.exception.code, 0)
+            self.assertEqual(resumed, [])
+
+            # 2) Valid answer to unchanged active plan-risk question (60) succeeds (exit 0).
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                self.df.cmd_answer(argparse.Namespace(
+                    slug=board, task="t_ep", event=60, text="A 退回重規劃", where="App 對話", add_scope=[],
+                ))
+            self.assertEqual(buf.getvalue().strip(), "resumed")
+            self.assertEqual(resumed, ["t_ep"])
+
+            # 3) Re-block on event 60, then mutate linked DEV card (via task_links) -> answer MUST fail!
+            with closing(sqlite3.connect(db)) as c, c:
+                c.execute("UPDATE tasks SET status = 'blocked', block_kind = 'needs_input' WHERE id = 't_ep'")
+                c.execute("UPDATE tasks SET body = '覆蓋：AC-1\n新增未核准重構\n' WHERE id = 't_dev'")
+            resumed.clear()
+            with self.assertRaises(SystemExit) as cm_mut:
+                self.df.cmd_answer(argparse.Namespace(
+                    slug=board, task="t_ep", event=60, text="A 退回重規劃", where="App 對話", add_scope=[],
+                ))
+            self.assertNotEqual(cm_mut.exception.code, 0)
+            self.assertEqual(resumed, [])
 
 
 class ExplicitProjectBindingTests(unittest.TestCase):
@@ -756,11 +872,21 @@ class ExplicitProjectBindingTests(unittest.TestCase):
         _create_projects_db(self.df.DATA / "projects.db", [("p-fail", "fail-proj", str(primary), None)])
         board_dir = self.df.BOARDS / slug
         board_dir.mkdir(parents=True, exist_ok=True)
+        # First verify binding_plan detects missing default_workdir on an existing board.json (AC-4).
         (board_dir / "board.json").write_text(json.dumps({"slug": slug, "project_id": None}), encoding="utf-8")
         self.df.save_state({slug: {
             "slug": slug, "repo": repo, "path": str(primary), "port": 19103, "default_branch": "main",
             "github": {"dev": "d", "reviewer": "r"},
         }})
+        _, actions_no_wd, probs_no_wd = self.df.binding_plan(slug, target_project="p-fail")
+        self.assertEqual(probs_no_wd, [])
+        self.assertIn("set-workdir", actions_no_wd)
+
+        # Now set default_workdir so bind_project exercises bind-board -> failing set-board-project.
+        (board_dir / "board.json").write_text(
+            json.dumps({"slug": slug, "project_id": None, "default_workdir": str(primary)}),
+            encoding="utf-8",
+        )
 
         def partial_bind_board(pid_or_slug, bslug):
             with closing(sqlite3.connect(self.df.DATA / "projects.db")) as c, c:
@@ -782,17 +908,31 @@ class ExplicitProjectBindingTests(unittest.TestCase):
         self.assertEqual(problems, [])
         self.assertEqual(remaining, ["set-board-project"])
 
-        self.df.verify_github_accounts = lambda: (True, [])
+        # Make gh_verified, deploy_ready, and standard_delivery all OK so ONLY incomplete binding remains.
+        (primary / ".devflow").mkdir(parents=True, exist_ok=True)
+        (primary / ".devflow" / "config.env").write_text("MERGE_METHOD=squash\n", encoding="utf-8")
+        self.df.gh_login = lambda role: f"{role}-acct"
         self.df.deploy_readiness = lambda s: []
-        self.df.standard_delivery_status = lambda p: {"ok": True, "missing": [], "drifted": []}
+        std_ok = {"ok": True, "checked": [], "missing": [], "drifted": [], "custom_allowed": False, "findings": []}
         buf = io.StringIO()
-        with redirect_stdout(buf), self.assertRaises(SystemExit) as cm2:
+        with (
+            mock.patch.object(self.df.standard_lib, "check_standard_delivery_dir", return_value=std_ok),
+            redirect_stdout(buf),
+            self.assertRaises(SystemExit) as cm2,
+        ):
             self.df.cmd_repo_doctor(argparse.Namespace(slug=slug))
         self.assertEqual(cm2.exception.code, 1)
         doc = json.loads(buf.getvalue())
+        self.assertTrue(doc["github_accounts_verified"])
+        self.assertTrue(doc["deploy_ready"])
+        self.assertTrue(doc["standard_delivery"]["ok"])
         self.assertEqual(doc["state"], "needs-bind")
         self.assertEqual(doc["actions"], ["set-board-project"])
         self.assertFalse(doc["delivery_allowed"])
+        self.assertTrue(
+            any("project-binding" in m and "set-board-project" in m for m in doc["bootstrap"]["missing_prerequisites"]),
+            doc["bootstrap"]["missing_prerequisites"],
+        )
 
         # User files and git history remain intact.
         self.assertEqual((primary / "notes.txt").read_text(encoding="utf-8"), "keep me\n")

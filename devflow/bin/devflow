@@ -282,12 +282,22 @@ def _bootstrap_handoff(
     contract: dict | None = None,
     std_delivery: dict | None = None,
     gh_verified: bool = True,
+    binding_state: str = "ok",
+    binding_actions: list[str] | None = None,
+    binding_problems: list[str] | None = None,
 ) -> dict:
     """Compute prerequisite readback and controlled bootstrap handoff steps for a repo.
     Normal PR card delivery is allowed ONLY after all prerequisites read back complete."""
     missing: list[str] = []
     if not gh_verified:
         missing.append("github-accounts: GitHub 帳號未驗證")
+    if binding_state != "ok" or binding_actions or binding_problems:
+        if binding_problems:
+            missing.append(f"project-binding: {'; '.join(binding_problems)}")
+        elif binding_actions:
+            missing.append(f"project-binding: 尚未完成綁定動作（{', '.join(binding_actions)}）")
+        else:
+            missing.append(f"project-binding: 綁定狀態為 {binding_state}")
     for item in deploy:
         if not item.get("ok"):
             detail = (item.get("detail") or "").strip()
@@ -526,7 +536,7 @@ def binding_plan(slug: str, *, target_project: str | None = None) -> tuple[dict 
         actions = [
             a for a, missing in (
                 ("align-path", path != target_path),
-                ("set-workdir", board_wd is not None and str(Path(board_wd)) != target_path),
+                ("set-workdir", board_exists(slug) and (board_wd is None or str(Path(board_wd)) != target_path)),
                 ("bind-board", p["board_slug"] != slug),
                 ("set-board-project", board_pid != p["id"]),
             )
@@ -648,6 +658,7 @@ def cmd_repo_doctor(a) -> None:
         handoff = _bootstrap_handoff(
             slug, e["repo"], e["default_branch"], deploy,
             std_delivery=std_delivery, gh_verified=gh_verified,
+            binding_state=state, binding_actions=actions, binding_problems=problems,
         )
         bad |= state != "ok" or not ready or not std_delivery["ok"] or bool(agents_errors)
         print(json.dumps({"slug": slug, "state": state, "project": project and project["id"],
@@ -4618,7 +4629,7 @@ def _record_verbatim_answer_on_body(board: str, target_id: str, block_ev: int, t
 
 
 def _plan_cards_from_db(board: str, epic: str) -> dict[str, dict]:
-    """Read an EPIC and its linked plan cards directly from `kanban.db` for stale-plan verification."""
+    """Fallback minimal-schema reader for an EPIC and its linked plan cards from `kanban.db`."""
     db = BOARDS / board / "kanban.db"
     if not db.is_file():
         return {}
@@ -4626,40 +4637,51 @@ def _plan_cards_from_db(board: str, epic: str) -> dict[str, dict]:
         rows = board_rows(board, "SELECT id, title, body, status, block_kind FROM tasks")
     except sqlite3.Error:
         return {}
-    by_id = {
+    all_tasks = {
         r["id"]: {
             "id": r["id"],
             "title": r.get("title") or "",
             "body": r.get("body") or "",
             "status": r.get("status") or "",
             "block_kind": r.get("block_kind"),
-            "parents": [],
-            "children": [],
         }
         for r in rows
     }
-    if epic not in by_id:
+    if epic not in all_tasks:
         return {}
+    parents_map: dict[str, list[str]] = {}
+    children_map: dict[str, list[str]] = {}
     with suppress(sqlite3.Error):
-        for rel in board_rows(board, "SELECT parent_id, child_id FROM task_relations"):
+        for rel in board_rows(board, "SELECT parent_id, child_id FROM task_links"):
             p, ch = rel.get("parent_id"), rel.get("child_id")
-            if p in by_id and ch in by_id:
-                by_id[ch]["parents"].append(p)
-                by_id[p]["children"].append(ch)
-    # Collect connected component of epic (plus cards referencing `EPIC: <epic>`).
-    seen = {epic}
-    queue = [epic]
-    for tid, c in by_id.items():
-        if tid not in seen and re.search(rf"\bEPIC:\s*{re.escape(epic)}\b", c["body"]):
-            seen.add(tid)
-            queue.append(tid)
-    while queue:
-        cur = queue.pop()
-        for nxt in (*by_id[cur]["parents"], *by_id[cur]["children"]):
-            if nxt not in seen and nxt in by_id:
-                seen.add(nxt)
-                queue.append(nxt)
-    return {tid: by_id[tid] for tid in seen}
+            if p in all_tasks and ch in all_tasks:
+                parents_map.setdefault(ch, []).append(p)
+                children_map.setdefault(p, []).append(ch)
+    shown: dict[str, dict] = {}
+    seen: set[str] = set()
+    todo = [epic, *[tid for tid, r in all_tasks.items() if tid != epic and epic in (r["body"] or "")]]
+    while todo:
+        tid = todo.pop()
+        if tid in seen or tid not in all_tasks:
+            continue
+        seen.add(tid)
+        t = all_tasks[tid]
+        title = t["title"] or ""
+        if title.startswith(PR_ADVISOR_TITLE) or t["status"] == "archived":
+            continue
+        body = t["body"] or ""
+        if tid != epic and (card_type(title) == "EPIC" or (EPIC_REF.search(body) and epic not in body)):
+            continue
+        parents = list(parents_map.get(tid, []))
+        children = list(children_map.get(tid, []))
+        shown[tid] = {**t, "parents": parents, "children": children}
+        todo.extend(parents)
+        if tid != epic:
+            todo.extend(children)
+    for c in shown.values():
+        c["parents"] = [p for p in c["parents"] if p in shown]
+        c["children"] = [p for p in c["children"] if p in shown]
+    return shown
 
 
 def answer(
@@ -4701,12 +4723,10 @@ def answer(
                     "re-check plan risk before answering"
                 )
             if pr_rec.get("question_event_id") == block_ev and pr_rec.get("gating"):
-                cur_cards = _plan_cards_from_db(board, task_id)
-                if not cur_cards:
-                    try:
-                        cur_cards = plan_cards(board, task_id)
-                    except Exception:
-                        cur_cards = {}
+                try:
+                    cur_cards = plan_cards(board, task_id)
+                except Exception:
+                    cur_cards = _plan_cards_from_db(board, task_id)
                 if task_id in cur_cards:
                     cur_rhash = plan_risk_fingerprint(task_id, cur_cards, pr_rec["gating"])
                     if cur_rhash != (q_hash or pr_rec["rhash"]):
