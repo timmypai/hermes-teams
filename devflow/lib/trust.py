@@ -65,6 +65,33 @@ def sha256_text(text: str | bytes) -> str:
 
 _GH_ROLES = ("builder", "reviewer")
 
+DEFAULT_ISOLATION_MODE = "os_isolated"
+
+ISOLATION_MODE_REGISTRY: dict[str, dict[str, bool]] = {
+    "os_isolated": {
+        "allow_pr_review": True,
+        "allow_ship_merge": True,
+        "allow_deploy": True,
+        "require_os_credential_isolation": True,
+    },
+    "single_user_desktop": {
+        "allow_pr_review": True,
+        "allow_ship_merge": False,
+        "allow_deploy": False,
+        "require_os_credential_isolation": False,
+    },
+}
+
+
+def isolation_policy(roles: dict[str, Any]) -> dict[str, Any]:
+    """Resolve declarative isolation_mode from roles/site config; fail closed on unknown values."""
+    raw = roles.get("isolation_mode", DEFAULT_ISOLATION_MODE)
+    mode = DEFAULT_ISOLATION_MODE if raw is None else raw
+    if not isinstance(mode, str) or mode not in ISOLATION_MODE_REGISTRY:
+        allowed = ", ".join(sorted(ISOLATION_MODE_REGISTRY))
+        raise ValueError(f"invalid isolation_mode {raw!r}; expected one of: {allowed}")
+    return {"mode": mode, **ISOLATION_MODE_REGISTRY[mode]}
+
 
 def _gh_paths(roles: dict[str, Any]) -> dict[str, Path]:
     directories = roles.get("gh")
