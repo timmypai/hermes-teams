@@ -709,6 +709,7 @@ def cmd_repo_doctor(a) -> None:
     """Read-only: each board's project binding and deploy channel; exit 1 when anything needs a
     write or a person."""
     bad = False
+    pol = trust_lib.isolation_policy(ROLES)
     try:
         trust_lib.gh_logins(ROLES, gh_login)
         gh_verified = True
@@ -744,6 +745,8 @@ def cmd_repo_doctor(a) -> None:
                           "agents_md_warnings": agents_warnings,
                           "merge_method": merge_method, "judgment_github_role": "reviewer",
                           "github_accounts_verified": gh_verified,
+                          "isolation_mode": pol["mode"],
+                          "isolation_policy": pol,
                           **handoff},
                          ensure_ascii=False))
     if bad:
@@ -934,6 +937,18 @@ def cmd_contract(a) -> None:
 
 def cmd_operate(a) -> None:
     """Dispatch one reviewed production UI operation and require the result from that run."""
+    pol = trust_lib.isolation_policy(ROLES)
+    if not pol["allow_deploy"]:
+        print(json.dumps({
+            "operated": False,
+            "isolation_mode": pol["mode"],
+            "isolation_policy": pol,
+            "reason": (
+                f"isolation_mode={pol['mode']!r} prohibits automated deploy/operate; "
+                "run under `os_isolated` or perform the operation manually"
+            ),
+        }, ensure_ascii=False))
+        sys.exit(5)
     import secrets
     e = entry(a.slug)
     repo, br = e["repo"], e["default_branch"]
@@ -7370,9 +7385,22 @@ def cmd_approve_plan(a) -> None:
 
 def cmd_ship_merge(a) -> None:
     """Exit 0 merged (or already merged); 3 waiting for the [ADV] verdict; 4 advisor says revise;
-    5 the shared deploy channel is not ready (output: capability question); 6 PR touches protected
-    files and lacks exact-head human approval; 7 governing EPIC is awaiting a user plan-risk
-    decision; 1 anything else (no judgment, PR changed meanwhile, invalid merge method, merge refused)."""
+    5 the shared deploy channel is not ready (output: capability question) or isolation_mode forbids
+    unattended ship merge; 6 PR touches protected files and lacks exact-head human approval;
+    7 governing EPIC is awaiting a user plan-risk decision; 1 anything else (no judgment, PR changed
+    meanwhile, invalid merge method, merge refused)."""
+    pol = trust_lib.isolation_policy(ROLES)
+    if not pol["allow_ship_merge"]:
+        print(json.dumps({
+            "merged": False,
+            "isolation_mode": pol["mode"],
+            "isolation_policy": pol,
+            "reason": (
+                f"isolation_mode={pol['mode']!r} prohibits unattended `devflow ship merge`; "
+                "require manual human merge after independent `review`, or run under `os_isolated`"
+            ),
+        }, ensure_ascii=False))
+        sys.exit(5)
     e = entry(a.board)
     repo = e["repo"]
     pr = pr_meta(repo, a.pr)

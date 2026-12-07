@@ -49,4 +49,5 @@ invalid KIT_REPO "${base[@]}" /bin/bash "$root/review-kit-pr.sh" 7
 invalid KIT_REVIEWER "${base[@]}" KIT_REPO=owner/repo /bin/bash "$root/review-kit-pr.sh" 7
 invalid KIT_REVIEWER_GH_DIR "${base[@]}" KIT_REPO=owner/repo KIT_REVIEWER=reviewer /bin/bash "$root/review-kit-pr.sh" 7
 python3 "$here/lint_plan_rules.py"
+python3 "$here/lint_isolation_policy.py"
 echo 'local kit approval policy and configuration checks passed (no review, merge or deployment performed)'

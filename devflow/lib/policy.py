@@ -15,6 +15,8 @@ import os
 from pathlib import Path
 from typing import Any
 
+from . import trust as trust_lib
+
 VALID_MERGE_METHODS = frozenset({"squash", "merge", "rebase"})
 VALID_PLAN_RISK_MODES = frozenset({"off", "needs_input", "advisor"})
 
@@ -283,6 +285,9 @@ def load_roles(root: Path) -> dict[str, Any]:
         if not isinstance(overrides, dict):
             raise ValueError(f"site configuration {section} must be an object")
         roles.setdefault(section, {}).update(overrides)
+    if "isolation_mode" in site:
+        roles["isolation_mode"] = site["isolation_mode"]
+    trust_lib.isolation_policy(roles)
     return roles
 
 
