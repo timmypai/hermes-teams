@@ -447,8 +447,12 @@ class NativePlanRiskAndRecurrenceTests(unittest.TestCase):
         self.assertEqual(problems, [])
         self.assertIn("migrate-open-cards", actions)
 
+        orig_deploy_readiness = self.df.deploy_readiness
+        orig_gh_login = self.df.gh_login
+        self.addCleanup(setattr, self.df, "deploy_readiness", orig_deploy_readiness)
+        self.addCleanup(setattr, self.df, "gh_login", orig_gh_login)
         self.df.deploy_readiness = lambda s: []
-        self.df.verify_github_accounts = lambda: {"dev": "dev-acct", "reviewer": "rev-acct"}
+        self.df.gh_login = lambda role: f"{role}-acct"
         buf = io.StringIO()
         with redirect_stdout(buf), self.assertRaises(SystemExit) as cm:
             self.df.cmd_repo_doctor(argparse.Namespace(slug=slug))
