@@ -9,6 +9,7 @@ import os
 import re
 import shutil
 import sqlite3
+import subprocess
 import tempfile
 import unittest
 from contextlib import closing, redirect_stdout
@@ -17,6 +18,18 @@ from types import SimpleNamespace
 
 from test_kanban_writes import native_interpreter
 from test_judgment import KIT, REPO, Fake, load_devflow
+
+
+def _init_native_board(db: Path) -> None:
+    db.parent.mkdir(parents=True, exist_ok=True)
+    if db.exists():
+        db.unlink()
+    init_code = (
+        "import sys; from pathlib import Path; "
+        "from hermes_cli import kanban_db_connect as k; "
+        "c = k.connect(Path(sys.argv[1])); c.close()"
+    )
+    subprocess.run([native_interpreter(), "-c", init_code, str(db)], check=True)
 
 
 class UnifiedTrustAndHumanApproval(unittest.TestCase):
@@ -264,23 +277,14 @@ class PlanRiskModeBehavior(unittest.TestCase):
         }
 
         db = self.root / "data" / "kanban" / "boards" / "b" / "kanban.db"
-        db.parent.mkdir(parents=True, exist_ok=True)
+        _init_native_board(db)
         epic_body = "## 目標\ng\n## 驗收\n- AC-1 [cli] ok\n  - S1 s\n    - Given g\n    - When w\n    - Then t\n"
         dev_body = f"## 目標\nd\n## 本卡完成\n{self.df.DONE_TEXT}\n## 驗收\n覆蓋：AC-1\nEPIC: t_ep1\n"
         with closing(sqlite3.connect(db)) as c, c:
-            c.executescript("""
-                CREATE TABLE tasks (
-                    id TEXT PRIMARY KEY, title TEXT, body TEXT, status TEXT, assignee TEXT,
-                    workspace_kind TEXT, workspace_path TEXT, completion_contract TEXT,
-                    created_by TEXT, result TEXT, goal_mode INTEGER NOT NULL DEFAULT 0,
-                    block_kind TEXT
-                );
-                CREATE TABLE task_links (parent_id TEXT, child_id TEXT);
-                CREATE TABLE task_events (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT, task_id TEXT, kind TEXT, payload TEXT, created_at INTEGER, run_id INTEGER
-                );
-            """)
-            c.executemany("INSERT INTO tasks VALUES (?,?,?,?,?,?,?,?,?,?,?,?)", [
+            c.executemany(
+                "INSERT INTO tasks (id, title, body, status, assignee, workspace_kind, workspace_path, "
+                "completion_contract, created_by, result, goal_mode, block_kind, created_at) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,1)", [
                 ("t_ep1", "[EPIC] e", epic_body, "todo", "orchestrator", "dir", str(self.root / "repo"),
                  None, "default", None, 0, None),
                 ("t_dev1", "[DEV] d", dev_body, "done", "developer", "worktree", str(self.root / "repo"),
@@ -290,7 +294,7 @@ class PlanRiskModeBehavior(unittest.TestCase):
                 ("t_sh_run", "[SHIP] running ship", "覆蓋：AC-1\nEPIC: t_ep1\n", "running", "devops", "dir",
                  str(self.root / "repo"), None, "orchestrator", None, 0, None),
             ])
-            c.executemany("INSERT INTO task_links VALUES (?,?)", [
+            c.executemany("INSERT INTO task_links (parent_id, child_id) VALUES (?,?)", [
                 ("t_dev1", "t_sh1"), ("t_sh1", "t_ep1"), ("t_sh_run", "t_ep1"),
             ])
 
@@ -324,12 +328,13 @@ class PlanRiskModeBehavior(unittest.TestCase):
         self.df.kanban = fake_kanban
         self.df.resume = fake_resume
 
-        # 1. Tick detects scope_creep -> blocks BOTH t_ep1 (needs_input) AND pending t_sh1 (dependency) in SQLite.
+        # 1. Tick detects scope_creep -> holds pending t_sh1 (dependency) and records pending plan-risk without fabricating blocked on todo t_ep1.
         st: dict = {}
         self.df.tick_board("b", st)
         with closing(sqlite3.connect(db)) as c:
             states = dict(c.execute("SELECT id, status || ':' || COALESCE(block_kind, '') FROM tasks").fetchall())
-        self.assertEqual(states["t_ep1"], "blocked:needs_input")
+        self.assertEqual(states["t_ep1"], "todo:")
+        self.assertEqual(self.df.load_plan_risk_state()["b/t_ep1"]["status"], "pending")
         self.assertEqual(states["t_sh1"], "blocked:dependency")
         self.assertEqual(st.get("plan_risk_holds", {}).get("t_ep1"), ["t_sh1"])
         self.assertEqual(st.get("advised", {}).get("t_ep1", []), [])
@@ -393,7 +398,7 @@ class PlanRiskModeBehavior(unittest.TestCase):
             q["name"]: {"probability": 0.9 if q["name"] == "scope_creep" else 0.05} for q in qs
         }
         self.df.tick_board("b", st)
-        self.assertEqual(sorted(t for t, _ in resumed), ["t_sh1", "t_sh_run"])
+        self.assertEqual(sorted(t for t, _ in resumed), ["t_ep1", "t_sh1", "t_sh_run"])
         self.assertNotIn("t_ep1", st.get("plan_risk_holds") or {})
         with closing(sqlite3.connect(db)) as c:
             states_after = dict(c.execute("SELECT id, status || ':' || COALESCE(block_kind, '') FROM tasks").fetchall())
@@ -417,8 +422,8 @@ class PlanRiskModeBehavior(unittest.TestCase):
             c.execute("UPDATE tasks SET status = 'ready', block_kind = NULL WHERE id = 't_sh1'")
             c.execute("""
                 INSERT INTO tasks (id, title, body, status, assignee, workspace_kind, workspace_path,
-                                   completion_contract, created_by, result, goal_mode, block_kind)
-                VALUES (?,?,?,?,?,?,?,?,?,?,?,?)
+                                   completion_contract, created_by, result, goal_mode, block_kind, created_at)
+                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,1)
             """, (
                 "t_dev2", "[DEV] extra unrequested subsystem",
                 f"## 目標\n額外功能\n## 本卡完成\n{self.df.DONE_TEXT}\n## 驗收\n覆蓋：AC-1\nEPIC: t_ep1\n",
@@ -428,7 +433,8 @@ class PlanRiskModeBehavior(unittest.TestCase):
         self.df.tick_board("b", st)
         with closing(sqlite3.connect(db)) as c:
             states_rearmed = dict(c.execute("SELECT id, status || ':' || COALESCE(block_kind, '') FROM tasks").fetchall())
-        self.assertEqual(states_rearmed["t_ep1"], "blocked:needs_input")
+        self.assertEqual(states_rearmed["t_ep1"], "todo:")
+        self.assertEqual(self.df.load_plan_risk_state()["b/t_ep1"]["status"], "pending")
         self.assertEqual(states_rearmed["t_sh1"], "blocked:dependency")
         self.assertEqual(sorted(st.get("plan_risk_holds", {}).get("t_ep1") or []), ["t_sh1", "t_sh_run"])
         f.pr.update(state="OPEN", mergeCommit=None)
@@ -517,28 +523,19 @@ class PlanRiskModeBehavior(unittest.TestCase):
         self.df.route_questions = lambda *a: False
 
         db = self.root / "data" / "kanban" / "boards" / "b" / "kanban.db"
-        db.parent.mkdir(parents=True, exist_ok=True)
+        _init_native_board(db)
         epic_body = "## 目標\ng\n## 驗收\n- AC-1 [cli] ok\n  - S1 s\n    - Given g\n    - When w\n    - Then t\n"
         with closing(sqlite3.connect(db)) as c, c:
-            c.executescript("""
-                CREATE TABLE tasks (
-                    id TEXT PRIMARY KEY, title TEXT, body TEXT, status TEXT, assignee TEXT,
-                    workspace_kind TEXT, workspace_path TEXT, completion_contract TEXT,
-                    created_by TEXT, result TEXT, goal_mode INTEGER NOT NULL DEFAULT 0,
-                    block_kind TEXT
-                );
-                CREATE TABLE task_links (parent_id TEXT, child_id TEXT);
-                CREATE TABLE task_events (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT, task_id TEXT, kind TEXT, payload TEXT, created_at INTEGER, run_id INTEGER
-                );
-            """)
-            c.executemany("INSERT INTO tasks VALUES (?,?,?,?,?,?,?,?,?,?,?,?)", [
+            c.executemany(
+                "INSERT INTO tasks (id, title, body, status, assignee, workspace_kind, workspace_path, "
+                "completion_contract, created_by, result, goal_mode, block_kind, created_at) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,1)", [
                 ("t_ep1", "[EPIC] e", epic_body, "todo", "orchestrator", "dir", str(self.root / "repo"),
                  None, "default", None, 0, None),
                 ("t_sh1", "[SHIP] s", "覆蓋：AC-1\nEPIC: t_ep1\n", "todo", "devops", "dir", str(self.root / "repo"),
                  None, "orchestrator", None, 0, None),
             ])
-            c.execute("INSERT INTO task_links VALUES ('t_sh1', 't_ep1')")
+            c.execute("INSERT INTO task_links (parent_id, child_id) VALUES ('t_sh1', 't_ep1')")
 
         def fake_kanban(board, cmd, *args):
             if cmd == "list":
@@ -582,7 +579,8 @@ class PlanRiskModeBehavior(unittest.TestCase):
         self.assertEqual(len(calls), 1)
         with closing(sqlite3.connect(db)) as c:
             states = dict(c.execute("SELECT id, status || ':' || COALESCE(block_kind, '') FROM tasks").fetchall())
-        self.assertEqual(states["t_ep1"], "blocked:needs_input")
+        self.assertEqual(states["t_ep1"], "todo:")
+        self.assertEqual(self.df.load_plan_risk_state()["b/t_ep1"]["status"], "pending")
         self.assertEqual(states["t_sh1"], "blocked:dependency")
 
     def test_ordinary_epic_needs_input_with_plan_risk_off_never_creates_permanent_plan_risk_lock(self) -> None:
@@ -696,22 +694,13 @@ class PlanRiskModeBehavior(unittest.TestCase):
         self.df.route_questions = lambda *a: False
 
         db = self.root / "data" / "kanban" / "boards" / "b" / "kanban.db"
-        db.parent.mkdir(parents=True, exist_ok=True)
+        _init_native_board(db)
         epic_body = "## 目標\ng\n## 驗收\n- AC-1 [cli] ok\n  - S1 s\n    - Given g\n    - When w\n    - Then t\n"
         with closing(sqlite3.connect(db)) as c, c:
-            c.executescript("""
-                CREATE TABLE tasks (
-                    id TEXT PRIMARY KEY, title TEXT, body TEXT, status TEXT, assignee TEXT,
-                    workspace_kind TEXT, workspace_path TEXT, completion_contract TEXT,
-                    created_by TEXT, result TEXT, goal_mode INTEGER NOT NULL DEFAULT 0,
-                    block_kind TEXT
-                );
-                CREATE TABLE task_links (parent_id TEXT, child_id TEXT);
-                CREATE TABLE task_events (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT, task_id TEXT, kind TEXT, payload TEXT, created_at INTEGER, run_id INTEGER
-                );
-            """)
-            c.executemany("INSERT INTO tasks VALUES (?,?,?,?,?,?,?,?,?,?,?,?)", [
+            c.executemany(
+                "INSERT INTO tasks (id, title, body, status, assignee, workspace_kind, workspace_path, "
+                "completion_contract, created_by, result, goal_mode, block_kind, created_at) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,1)", [
                 ("t_ep1", "[EPIC] e", epic_body, "todo", "orchestrator", "dir", str(self.root / "repo"),
                  None, "default", None, 0, None),
                 ("t_dev1", "[DEV] d1", "覆蓋：AC-1\nAllowed-Scope: app/**\nEPIC: t_ep1\nPlan v1 risky\n", "todo", "developer", "worktree",
@@ -719,7 +708,7 @@ class PlanRiskModeBehavior(unittest.TestCase):
                 ("t_sh1", "[SHIP] s", "覆蓋：AC-1\nEPIC: t_ep1\n", "todo", "devops", "dir", str(self.root / "repo"),
                  None, "orchestrator", None, 0, None),
             ])
-            c.executemany("INSERT INTO task_links VALUES (?,?)", [("t_dev1", "t_sh1"), ("t_sh1", "t_ep1")])
+            c.executemany("INSERT INTO task_links (parent_id, child_id) VALUES (?,?)", [("t_dev1", "t_sh1"), ("t_sh1", "t_ep1")])
 
         def fake_kanban(board, cmd, *args):
             if cmd == "list":
@@ -749,11 +738,14 @@ class PlanRiskModeBehavior(unittest.TestCase):
             q["name"]: {"probability": 0.9 if q["name"] == "scope_creep" else 0.05} for q in qs
         }
 
-        # Tick 1: H1 pending and EPIC blocked with H1 question.
+        # Tick 1: H1 pending; then EPIC enters ready and gets natively blocked with H1 question.
         st: dict = {}
         self.df.tick_board("b", st)
         rec1 = self.df.load_plan_risk_state()["b/t_ep1"]
         h1 = rec1["rhash"]
+        with closing(sqlite3.connect(db)) as c, c:
+            c.execute("UPDATE tasks SET status = 'ready', block_kind = NULL WHERE id = 't_ep1'")
+        self.df.tick_board("b", st)
         ev1 = self.df.block_event("b", "t_ep1")
         self.assertIsNotNone(ev1)
         self.assertIn(h1, self.df.block_reason("b", ev1))
@@ -812,24 +804,13 @@ class PlanRiskModeBehavior(unittest.TestCase):
                     self.df.PLAN_RISK_STATE.unlink()
 
                 db = self.root / "data" / "kanban" / "boards" / "b" / "kanban.db"
-                db.parent.mkdir(parents=True, exist_ok=True)
-                if db.exists():
-                    db.unlink()
+                _init_native_board(db)
                 epic_body = "## 目標\ng\n## 驗收\n- AC-1 [cli] ok\n  - S1 s\n    - Given g\n    - When w\n    - Then t\n"
                 with closing(sqlite3.connect(db)) as c, c:
-                    c.executescript("""
-                        CREATE TABLE tasks (
-                            id TEXT PRIMARY KEY, title TEXT, body TEXT, status TEXT, assignee TEXT,
-                            workspace_kind TEXT, workspace_path TEXT, completion_contract TEXT,
-                            created_by TEXT, result TEXT, goal_mode INTEGER NOT NULL DEFAULT 0,
-                            block_kind TEXT
-                        );
-                        CREATE TABLE task_links (parent_id TEXT, child_id TEXT);
-                        CREATE TABLE task_events (
-                            id INTEGER PRIMARY KEY AUTOINCREMENT, task_id TEXT, kind TEXT, payload TEXT, created_at INTEGER, run_id INTEGER
-                        );
-                    """)
-                    c.executemany("INSERT INTO tasks VALUES (?,?,?,?,?,?,?,?,?,?,?,?)", [
+                    c.executemany(
+                        "INSERT INTO tasks (id, title, body, status, assignee, workspace_kind, workspace_path, "
+                        "completion_contract, created_by, result, goal_mode, block_kind, created_at) "
+                        "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,1)", [
                         ("t_ep1", "[EPIC] e", epic_body, "todo", "orchestrator", "dir", str(self.root / "repo"),
                          None, "default", None, 0, None),
                         ("t_dev1", "[DEV] d1", "覆蓋：AC-1\nAllowed-Scope: app/**\nEPIC: t_ep1\nRisky extra subsystem\n", "todo", "developer",
@@ -839,7 +820,7 @@ class PlanRiskModeBehavior(unittest.TestCase):
                         ("t_sh2", "[SHIP] s2", "覆蓋：AC-1\nEPIC: t_ep1\n", "blocked", "devops", "dir",
                          str(self.root / "repo"), None, "orchestrator", None, 0, "dependency"),
                     ])
-                    c.executemany("INSERT INTO task_links VALUES (?,?)", [
+                    c.executemany("INSERT INTO task_links (parent_id, child_id) VALUES (?,?)", [
                         ("t_dev1", "t_sh1"), ("t_sh1", "t_ep1"), ("t_sh2", "t_ep1"),
                     ])
                     c.execute(

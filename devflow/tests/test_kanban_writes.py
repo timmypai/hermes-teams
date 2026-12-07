@@ -62,11 +62,32 @@ class UnavailableWriter(BoardCase):
 
 
 class NativeWriter(BoardCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.db = self.root / "b" / "kanban.db"
+        self.db.parent.mkdir()
+        init_code = (
+            "import sys; from pathlib import Path; "
+            "from hermes_cli import kanban_db_connect as k; "
+            "c = k.connect(Path(sys.argv[1])); c.close()"
+        )
+        subprocess.run([native_interpreter(), "-c", init_code, str(self.db)], check=True)
+        with closing(sqlite3.connect(self.db)) as c, c:
+            c.executemany(
+                "INSERT INTO tasks(id, title, body, status, created_at) VALUES (?,?,?,?,1)",
+                [("work", "w", "", "ready"), ("ship", "s", "", "todo"), ("epic", "e", "", "todo")],
+            )
+
     def test_goal_mode_changes_only_unclaimed_pending_work(self):
         args = self.command, native_interpreter(), self.root, "b"
         with closing(sqlite3.connect(self.db)) as c, c:
-            c.executemany("INSERT INTO tasks(id,status) VALUES (?,?)", [(s, s) for s in ("todo", "scheduled", "running", "review", "done")])
-            c.execute("INSERT INTO task_events(task_id,kind) VALUES ('work','claimed')")
+            c.executemany(
+                "INSERT INTO tasks(id, title, body, status, created_at) VALUES (?,?,?,?,1)",
+                [(s, s, "", s) for s in ("todo", "scheduled", "running", "review", "done")],
+            )
+            c.execute("INSERT INTO task_events(task_id,kind,created_at) VALUES ('work','claimed',1)")
         for tid, expected in (("todo", True), ("ship", True), ("scheduled", True), ("running", False),
                               ("review", False), ("done", False), ("work", False)):
             with self.subTest(task=tid):
@@ -76,9 +97,13 @@ class NativeWriter(BoardCase):
 
     def test_native_hold_and_escalation_have_committed_events(self):
         args = self.command, native_interpreter(), self.root, "b"
+        with closing(sqlite3.connect(self.db)) as c, c:
+            c.execute("UPDATE tasks SET status='ready' WHERE id='epic'")
         event_id, transient = adapter.mark_plan_needs_input(*args, "epic", "needs operator review")
         self.assertFalse(transient)
         self.assertIsInstance(event_id, int)
+        # todo cards must NOT fabricate a blocked event.
+        self.assertEqual(adapter.mark_plan_needs_input(*args, "ship", "should not block todo"), (None, False))
         self.assertEqual(adapter.hold_task_dependency(*args, "ship", "waiting for epic"), (True, False))
         with closing(sqlite3.connect(self.db)) as c:
             self.assertEqual(c.execute("SELECT task_id, kind FROM task_events WHERE id=?", (event_id,)).fetchone(), ("epic", "blocked"))
